@@ -547,26 +547,32 @@ def list_programs(request):
     }
     """
     user = request.user
+    role_lower = (getattr(user, "role", "") or "").lower()
     center_name = request.query_params.get("center_name", "")
+    center_id = request.query_params.get("center_id", "")
 
     from accounts.utils import get_current_db
     current_db = get_current_db() or 'default'
 
-    # Support both role formats
-    if user.role in ['super_admin', 'SUPER_ADMIN']:
+    if role_lower == 'super_admin':
         programs = Program.objects.using(current_db).all()
-        if center_name:
+        if center_id:
+            programs = programs.filter(center_id=center_id)
+        elif center_name:
             programs = programs.filter(center__name__icontains=center_name)
-    elif user.role in ['admin', 'ADMIN', 'institute_admin']:
-        if not user.center:
+    elif role_lower in ('admin', 'institute_admin', 'center_admin', 'exam_admin', 'teacher'):
+        institute_id = getattr(user, 'institute_id', None) or (user.center.institute_id if getattr(user, 'center', None) else None)
+        if not institute_id:
             return Response(
-                {"detail": "Admin user is not linked to any center."},
+                {"detail": "User is not linked to any institute or center."},
                 status=status.HTTP_400_BAD_REQUEST,
             )
-        programs = Program.objects.using(current_db).filter(institute_id=user.center.institute_id)
+        programs = Program.objects.using(current_db).filter(institute_id=institute_id)
+        if center_id:
+            programs = programs.filter(center_id=center_id)
     else:
         return Response(
-            {"detail": "Only Super Admin and Admin can view programs."},
+            {"detail": "Only Admin, Staff, and Super Admin can view programs."},
             status=status.HTTP_403_FORBIDDEN,
         )
 

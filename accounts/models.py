@@ -631,7 +631,6 @@ class DeviceSession(models.Model):
     )
     device_fingerprint = models.CharField(
         max_length=255,
-        unique=True,
         db_index=True,
         help_text="Unique identifier for the device based on browser and hardware characteristics"
     )
@@ -680,6 +679,7 @@ class DeviceSession(models.Model):
 
     class Meta:
         ordering = ['-created_at']
+        unique_together = [('user', 'device_fingerprint')]
         indexes = [
             models.Index(fields=['user', 'is_active']),
             models.Index(fields=['device_fingerprint']),

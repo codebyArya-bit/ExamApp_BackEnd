@@ -33,8 +33,8 @@ except ImportError as e:
 try:
     import mediapipe as mp
     MEDIAPIPE_AVAILABLE = True
-except ImportError:
-    logger.warning("MediaPipe not available. Install with: pip install mediapipe")
+except ImportError as e:
+    logger.warning("MediaPipe not available (%s). Install with: pip install mediapipe", e)
     mp = None
     MEDIAPIPE_AVAILABLE = False
 
@@ -68,8 +68,8 @@ class MediaPipeProctoringSystem:
                 self.face_mesh = self.mp_face_mesh.FaceMesh(
                     max_num_faces=2,  # Detect up to 2 faces
                     refine_landmarks=True,  # Enable iris landmarks (IMPORTANT!)
-                    min_detection_confidence=0.5,
-                    min_tracking_confidence=0.5
+                    min_detection_confidence=0.7,
+                    min_tracking_confidence=0.6
                 )
                 
                 logger.info("MediaPipe Face Mesh initialized successfully")
@@ -159,7 +159,18 @@ class MediaPipeProctoringSystem:
                     'processing_time': time.time() - start_time
                 }
             
-            face_count = len(results.multi_face_landmarks)
+            # Filter out tiny background false-positive detections (< 1.5% frame span)
+            valid_faces = []
+            for landmarks in results.multi_face_landmarks:
+                xs = [lm.x for lm in landmarks.landmark]
+                ys = [lm.y for lm in landmarks.landmark]
+                area = (max(xs) - min(xs)) * (max(ys) - min(ys))
+                if area >= 0.015:
+                    valid_faces.append(landmarks)
+            if not valid_faces:
+                valid_faces = results.multi_face_landmarks
+
+            face_count = len(valid_faces)
             
             # Multiple faces detected
             if face_count > 1:
@@ -171,7 +182,7 @@ class MediaPipeProctoringSystem:
                 })
             
             # Analyze first face (primary student)
-            face_landmarks = results.multi_face_landmarks[0]
+            face_landmarks = valid_faces[0]
             
             # 1. GAZE DETECTION (Most Important!)
             gaze_result = self._analyze_gaze_direction(face_landmarks, width, height)

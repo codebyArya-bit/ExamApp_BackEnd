@@ -1,0 +1,366 @@
+Exam Flow release verification
+Branch hotfix/release-completeness
+Commit 28141c1f0178677fea364f89a0f5ed0fafcfac60
+Base 9cd89268e7299ae9ec5139d585ba2b462eabfdb7
+The staged source was exported using git checkout-index. Windows resolves the existing README.md and Readme.md paths to the same file. Python source paths were distinct.
+PostgreSQL 18 was initialized in a disposable directory on port 55439. Connecting to it from the sandbox failed with Windows socket error 10013. PostgreSQL verification remains open.
+The migration probe ran 0030 through 0033 from the 0029 schema on two isolated SQLite aliases.
+
+Changed files
+A	accounts/tests_user_password_contract.py
+A	exam_flow_backend/review_test_settings.py
+A	exams/completed_activity.py
+A	exams/evaluation_progress.py
+M	exams/evaluation_service.py
+M	exams/evaluation_views.py
+A	exams/migrations/0030_questionevaluation_review_comments.py
+A	exams/migrations/0031_questionevaluation_review_requested_at.py
+A	exams/migrations/0032_evaluationbatch_affected_attempt_ids.py
+A	exams/migrations/0033_questionevaluation_review_replied_at.py
+A	exams/result_helpers.py
+A	exams/review_scope.py
+M	exams/serializers.py
+M	exams/student_analytics_urls.py
+M	exams/student_analytics_views.py
+A	exams/test_teacher_dashboard_errors.py
+A	exams/test_timed_submission.py
+A	exams/tests_completed_activity.py
+A	exams/tests_results_api_hotfix.py
+A	exams/tests_teacher_review.py
+M	exams/views.py
+A	questions/services/numeric_answers.py
+
+Commands from the clean export using the backend virtual environment Python
+python manage.py check --settings=exam_flow_backend.review_test_settings
+python manage.py makemigrations --check --dry-run --settings=exam_flow_backend.review_test_settings
+python manage.py test accounts.tests_user_password_contract exams.tests_results_api_hotfix exams.tests_teacher_review exams.tests_completed_activity exams.test_teacher_dashboard_errors exams.test_timed_submission exams.tests_question_paper_pdf questions.tests_paper_extraction questions.tests_v3_tenant_hotfix --settings=exam_flow_backend.review_test_settings -v 2
+
+Import audit
+MISSING IMPORTS ON VERIFIED MAIN: [('exams/ai_evaluation_views.py', 'exams.review_scope'), ('exams/evaluation_service.py', 'exams.evaluation_progress'), ('exams/evaluation_service.py', 'questions.services.numeric_answers'), ('exams/evaluation_urls.py', 'exams.completed_activity'), ('exams/evaluation_views.py', 'exams.evaluation_progress'), ('exams/evaluation_views.py', 'exams.review_scope'), ('exams/views.py', 'exams.review_scope'), ('questions/answer_extraction_views.py', 'questions.services.numeric_answers')]
+MISSING IMPORTS IN CLEAN STAGED COPY: []
+Audited 30 changed Python source files
+New staged files exclude environment files, key material paths, database dumps and virtual environments.
+
+Startup and migration output
+C:\Users\Oppen\OneDrive\Desktop\Daasho Exam\ExamApp_BackEnd\venv\Lib\site-packages\rest_framework_simplejwt\__init__.py:1: UserWarning: pkg_resources is deprecated as an API. See https://setuptools.pypa.io/en/latest/pkg_resources.html. The pkg_resources package is slated for removal as early as 2025-11-30. Refrain from using this package or pin to Setuptools<81.
+  from pkg_resources import DistributionNotFound, get_distribution
+C:\Users\Oppen\OneDrive\Desktop\Daasho Exam\ExamApp_BackEnd\venv\Lib\site-packages\google\api_core\_python_version_support.py:266: FutureWarning: You are using a Python version (3.11.9) which Google will stop supporting in new releases of google.api_core once it reaches its end of life (2027-10-24). Please upgrade to the latest Python version, or at least Python 3.12, to continue receiving updates for google.api_core past that date.
+  warnings.warn(message, FutureWarning)
+2026-12-03 10:43:12,736 WARNING [exams.ai_proctoring] [rid=-] MediaPipe not available. Install with: pip install mediapipe
+2026-12-03 10:43:12,736 WARNING [exams.ai_proctoring] [rid=-] MediaPipe not available. Install with: pip install mediapipe
+System check identified no issues (0 silenced).
+C:\Users\Oppen\OneDrive\Desktop\Daasho Exam\ExamApp_BackEnd\venv\Lib\site-packages\rest_framework_simplejwt\__init__.py:1: UserWarning: pkg_resources is deprecated as an API. See https://setuptools.pypa.io/en/latest/pkg_resources.html. The pkg_resources package is slated for removal as early as 2025-11-30. Refrain from using this package or pin to Setuptools<81.
+  from pkg_resources import DistributionNotFound, get_distribution
+C:\Users\Oppen\OneDrive\Desktop\Daasho Exam\ExamApp_BackEnd\venv\Lib\site-packages\google\api_core\_python_version_support.py:266: FutureWarning: You are using a Python version (3.11.9) which Google will stop supporting in new releases of google.api_core once it reaches its end of life (2027-10-24). Please upgrade to the latest Python version, or at least Python 3.12, to continue receiving updates for google.api_core past that date.
+  warnings.warn(message, FutureWarning)
+2026-12-03 10:43:19,840 WARNING [exams.ai_proctoring] [rid=-] MediaPipe not available. Install with: pip install mediapipe
+2026-12-03 10:43:19,841 WARNING [exams.ai_proctoring] [rid=-] MediaPipe not available. Install with: pip install mediapipe
+No changes detected
+C:\Users\Oppen\OneDrive\Desktop\Daasho Exam\ExamApp_BackEnd\venv\Lib\site-packages\rest_framework_simplejwt\__init__.py:1: UserWarning: pkg_resources is deprecated as an API. See https://setuptools.pypa.io/en/latest/pkg_resources.html. The pkg_resources package is slated for removal as early as 2025-11-30. Refrain from using this package or pin to Setuptools<81.
+  from pkg_resources import DistributionNotFound, get_distribution
+IMPORT OK: exams.evaluation_progress
+IMPORT OK: exams.review_scope
+C:\Users\Oppen\OneDrive\Desktop\Daasho Exam\ExamApp_BackEnd\venv\Lib\site-packages\google\api_core\_python_version_support.py:266: FutureWarning: You are using a Python version (3.11.9) which Google will stop supporting in new releases of google.api_core once it reaches its end of life (2027-10-24). Please upgrade to the latest Python version, or at least Python 3.12, to continue receiving updates for google.api_core past that date.
+  warnings.warn(message, FutureWarning)
+IMPORT OK: exams.completed_activity
+IMPORT OK: questions.services.numeric_answers
+IMPORT OK: exams.result_helpers
+WSGI startup OK
+default plan: [('exams', '0030_questionevaluation_review_comments', False), ('exams', '0031_questionevaluation_review_requested_at', False), ('exams', '0032_evaluationbatch_affected_attempt_ids', False), ('exams', '0033_questionevaluation_review_replied_at', False)]
+default all four migrations applied and six columns verified on isolated SQLite
+release_tenant plan: [('exams', '0030_questionevaluation_review_comments', False), ('exams', '0031_questionevaluation_review_requested_at', False), ('exams', '0032_evaluationbatch_affected_attempt_ids', False), ('exams', '0033_questionevaluation_review_replied_at', False)]
+release_tenant all four migrations applied and six columns verified on isolated SQLite
+
+Full output from final regression run
+C:\Users\Oppen\OneDrive\Desktop\Daasho Exam\ExamApp_BackEnd\venv\Lib\site-packages\google\api_core\_python_version_support.py:266: FutureWarning: You are using a Python version (3.11.9) which Google will stop supporting in new releases of google.api_core once it reaches its end of life (2027-10-24). Please upgrade to the latest Python version, or at least Python 3.12, to continue receiving updates for google.api_core past that date.
+  warnings.warn(message, FutureWarning)
+C:\Users\Oppen\OneDrive\Desktop\Daasho Exam\ExamApp_BackEnd\venv\Lib\site-packages\rest_framework_simplejwt\__init__.py:1: UserWarning: pkg_resources is deprecated as an API. See https://setuptools.pypa.io/en/latest/pkg_resources.html. The pkg_resources package is slated for removal as early as 2025-11-30. Refrain from using this package or pin to Setuptools<81.
+  from pkg_resources import DistributionNotFound, get_distribution
+Found 81 test(s).
+Creating test database for alias 'default' ('file:memorydb_default?mode=memory&cache=shared')...
+
+Operations to perform:
+  Synchronize unmigrated apps: accounts, admin, auth, billing, contenttypes, corsheaders, django_filters, drf_spectacular, exams, messages, omr, patterns, questions, rest_framework, sessions, staticfiles, timetable
+  Apply all migrations: (none)
+Synchronizing apps without migrations:
+  Creating tables...
+    Creating table django_admin_log
+    Creating table auth_permission
+    Creating table auth_group
+    Creating table django_content_type
+    Creating table django_session
+    Creating table accounts_institute
+    Creating table accounts_user
+    Creating table accounts_userinstitutemembership
+    Creating table accounts_center
+    Creating table accounts_program
+    Creating table accounts_batch
+    Creating table accounts_enrollment
+    Creating table accounts_instituteinvitation
+    Creating table accounts_userpermission
+    Creating table accounts_institutesettings
+    Creating table accounts_devicesession
+    Creating table accounts_activitylog
+    Creating table exams_exam
+    Creating table exams_examreschedule
+    Creating table exams_examattempt
+    Creating table exams_examresult
+    Creating table exams_examviolation
+    Creating table exams_examproctoring
+    Creating table exams_proctoringsnapshot
+    Creating table exams_proctoringvideoclip
+    Creating table exams_examinvitation
+    Creating table exams_examanalytics
+    Creating table exams_questionanalytics
+    Creating table exams_questionevaluation
+    Creating table exams_evaluationbatch
+    Creating table exams_evaluationsettings
+    Creating table exams_evaluationprogress
+    Creating table exams_evaluationrubric
+    Creating table exams_publicexamaccesslog
+    Creating table questions_questionbank
+    Creating table questions_question
+    Creating table questions_examquestion
+    Creating table questions_questionimage
+    Creating table questions_questioncomment
+    Creating table questions_questiontemplate
+    Creating table question_embeddings
+    Creating table questions_chathistory
+    Creating table questions_ocrresult
+    Creating table questions_extractionjob
+    Creating table questions_extractedquestion
+    Creating table questions_preanalysisjob
+    Creating table questions_answerextractionjob
+    Creating table questions_extractedanswer
+    Creating table patterns_subject
+    Creating table patterns_exampattern
+    Creating table patterns_patternsection
+    Creating table patterns_patterntemplate
+    Creating table timetable_timetable
+    Creating table timetable_dayslot
+    Creating table timetable_timetableentry
+    Creating table timetable_teacherconstraint
+    Creating table timetable_teacheravailability
+    Creating table timetable_teacherslotavailability
+    Creating table timetable_timetablebatch
+    Creating table timetable_batchfacultyload
+    Creating table timetable_fixedslot
+    Creating table timetable_timetableholiday
+    Creating table omr_omrsheet
+    Creating table omr_omrsubmission
+    Creating table omr_answerkey
+    Creating table billing_subscriptionplan
+    Creating table billing_institutesubscription
+    Creating table billing_wallet
+    Creating table billing_transaction
+    Creating table billing_globalpricing
+    Creating table billing_institutepricing
+    Creating table billing_billinginvoice
+    Creating table billing_invoicelineitem
+    Creating table billing_usagemetric
+    Running deferred SQL...
+Running migrations:
+  No migrations to apply.
+2026-12-03 10:44:22,991 WARNING [exams.ai_proctoring] [rid=-] MediaPipe not available. Install with: pip install mediapipe
+2026-12-03 10:44:22,991 WARNING [exams.ai_proctoring] [rid=-] MediaPipe not available. Install with: pip install mediapipe
+System check identified no issues (0 silenced).
+test_batch_failure_stays_pending_and_single_retry_updates_counts (exams.tests_teacher_review.TeacherReviewTests.test_batch_failure_stays_pending_and_single_retry_updates_counts) ... 2026-12-03 10:44:23,747 ERROR [exams.evaluation_service] [rid=-] AI evaluation failed for question 1: Mock AI failure
+2026-12-03 10:44:23,769 INFO [exams.evaluation_service] [rid=-] AI Evaluation successful for attempt 1, question 1. Score: 4.0
+ok
+test_institute_admin_retains_cross_center_review_access (exams.tests_teacher_review.TeacherReviewTests.test_institute_admin_retains_cross_center_review_access) ... ok
+test_student_request_and_teacher_reply_preserve_grading (exams.tests_teacher_review.TeacherReviewTests.test_student_request_and_teacher_reply_preserve_grading) ... 2026-12-03 10:44:23,852 WARNING [django.request] [rid=-] Not Found: /api/evaluation/attempts/2/questions/1/review-request/
+2026-12-03 10:44:23,880 WARNING [django.request] [rid=-] Not Found: /api/evaluation/questions/2/feedback/
+ok
+test_student_results_keep_working_without_evaluation_settings (exams.tests_teacher_review.TeacherReviewTests.test_student_results_keep_working_without_evaluation_settings) ... ok
+test_teacher_attempts_and_evaluations_are_center_scoped (exams.tests_teacher_review.TeacherReviewTests.test_teacher_attempts_and_evaluations_are_center_scoped) ... 2026-12-03 10:44:24,121 WARNING [django.request] [rid=-] Not Found: /api/exams/attempts/2/
+2026-12-03 10:44:24,130 WARNING [django.request] [rid=-] Forbidden: /api/exams/attempts/2/results/
+2026-12-03 10:44:24,137 WARNING [django.request] [rid=-] Forbidden: /api/evaluation/attempts/2/questions/
+2026-12-03 10:44:24,146 WARNING [django.request] [rid=-] Forbidden: /api/evaluation/questions/2/ai/
+2026-12-03 10:44:24,154 WARNING [django.request] [rid=-] Forbidden: /api/evaluation/questions/2/manual/
+ok
+test_batch_execution_records_viewable_attempt_scope (exams.tests_completed_activity.CompletedActivityTests.test_batch_execution_records_viewable_attempt_scope) ... 2026-12-03 10:44:24,265 ERROR [exams.evaluation_service] [rid=-] AI evaluation failed for question 1: PRIVATE TOKEN
+ok
+test_evaluation_requires_all_eligible_questions_and_reports_mixed_grading (exams.tests_completed_activity.CompletedActivityTests.test_evaluation_requires_all_eligible_questions_and_reports_mixed_grading) ... ok
+test_filter_search_and_validation_preserve_unfiltered_totals (exams.tests_completed_activity.CompletedActivityTests.test_filter_search_and_validation_preserve_unfiltered_totals) ... 2026-12-03 10:44:24,514 WARNING [django.request] [rid=-] Bad Request: /api/evaluation/exams/1/completed-activity/
+2026-12-03 10:44:24,518 WARNING [django.request] [rid=-] Bad Request: /api/evaluation/exams/1/completed-activity/
+2026-12-03 10:44:24,522 WARNING [django.request] [rid=-] Bad Request: /api/evaluation/exams/1/completed-activity/
+2026-12-03 10:44:24,527 WARNING [django.request] [rid=-] Bad Request: /api/evaluation/exams/1/completed-activity/
+2026-12-03 10:44:24,529 WARNING [django.request] [rid=-] Bad Request: /api/evaluation/exams/1/completed-activity/
+2026-12-03 10:44:24,532 WARNING [django.request] [rid=-] Bad Request: /api/evaluation/exams/1/completed-activity/
+ok
+test_graded_recheck_and_reply_keep_score_and_completion_time (exams.tests_completed_activity.CompletedActivityTests.test_graded_recheck_and_reply_keep_score_and_completion_time) ... 2026-12-03 10:44:24,551 WARNING [django.request] [rid=-] Forbidden: /api/evaluation/exams/1/completed-activity/
+ok
+test_scope_before_totals_filters_and_all_activity_pagination (exams.tests_completed_activity.CompletedActivityTests.test_scope_before_totals_filters_and_all_activity_pagination) ... 2026-12-03 10:44:24,797 WARNING [django.request] [rid=-] Forbidden: /api/exams/attempts/2/results/
+ok
+test_shared_exam_rules_and_admin_legacy_tasks (exams.tests_completed_activity.CompletedActivityTests.test_shared_exam_rules_and_admin_legacy_tasks) ... ok
+test_ai_provider_failure_is_http_200_with_pending_question (exams.test_teacher_dashboard_errors.TeacherDashboardErrorsTests.test_ai_provider_failure_is_http_200_with_pending_question) ... 2026-12-03 10:44:24,885 ERROR [exams.evaluation_service] [rid=-] AI evaluation failed for question 1: Disposable provider failure
+ok
+test_batch_failure_and_retry_change_only_in_scope_grading (exams.test_teacher_dashboard_errors.TeacherDashboardErrorsTests.test_batch_failure_and_retry_change_only_in_scope_grading) ... 2026-12-03 10:44:24,929 ERROR [exams.evaluation_service] [rid=-] AI evaluation failed for question 1: Disposable provider failure
+2026-12-03 10:44:24,953 INFO [exams.evaluation_service] [rid=-] AI Evaluation successful for attempt 1, question 1. Score: 4.0
+2026-12-03 10:44:25,028 WARNING [django.request] [rid=-] Bad Request: /api/exams/evaluation/questions/1/ai/
+ok
+test_disabled_ai_is_expected_validation (exams.test_teacher_dashboard_errors.TeacherDashboardErrorsTests.test_disabled_ai_is_expected_validation) ... 2026-12-03 10:44:25,081 WARNING [django.request] [rid=-] Bad Request: /api/exams/evaluation/questions/1/ai/
+2026-12-03 10:44:25,111 WARNING [django.request] [rid=-] Bad Request: /api/evaluation/exams/1/batch-ai/
+ok
+test_feedback_on_graded_question_changes_only_comment (exams.test_teacher_dashboard_errors.TeacherDashboardErrorsTests.test_feedback_on_graded_question_changes_only_comment) ... ok
+test_known_bug_missing_settings_returns_500_before_first_settings_read (exams.test_teacher_dashboard_errors.TeacherDashboardErrorsTests.test_known_bug_missing_settings_returns_500_before_first_settings_read) ... 2026-12-03 10:44:25,243 ERROR [django.request] [rid=-] Internal Server Error: /api/exams/evaluation/questions/1/ai/
+2026-12-03 10:44:25,341 ERROR [django.request] [rid=-] Internal Server Error: /api/evaluation/exams/1/batch-ai/
+ok
+test_manual_marks_and_comment_validation_return_400 (exams.test_teacher_dashboard_errors.TeacherDashboardErrorsTests.test_manual_marks_and_comment_validation_return_400) ... 2026-12-03 10:44:25,430 WARNING [django.request] [rid=-] Bad Request: /api/exams/evaluation/questions/1/manual/
+2026-12-03 10:44:25,459 WARNING [django.request] [rid=-] Bad Request: /api/exams/evaluation/questions/1/manual/
+2026-12-03 10:44:25,485 WARNING [django.request] [rid=-] Bad Request: /api/exams/evaluation/questions/1/manual/
+2026-12-03 10:44:25,507 WARNING [django.request] [rid=-] Bad Request: /api/evaluation/questions/1/feedback/
+2026-12-03 10:44:25,529 WARNING [django.request] [rid=-] Bad Request: /api/evaluation/questions/1/feedback/
+ok
+test_overview_and_evaluation_reads_show_only_the_teacher_center (exams.test_teacher_dashboard_errors.TeacherDashboardErrorsTests.test_overview_and_evaluation_reads_show_only_the_teacher_center) ... ok
+test_overview_batches_and_missing_center_validation (exams.test_teacher_dashboard_errors.TeacherDashboardErrorsTests.test_overview_batches_and_missing_center_validation) ... 2026-12-03 10:44:25,912 WARNING [django.request] [rid=-] Bad Request: /api/timetable/batches/
+ok
+test_recent_tests_lists_and_opens_only_in_scope_attempts (exams.test_teacher_dashboard_errors.TeacherDashboardErrorsTests.test_recent_tests_lists_and_opens_only_in_scope_attempts) ... 2026-12-03 10:44:26,077 WARNING [django.request] [rid=-] Forbidden: /api/evaluation/attempts/2/questions/
+ok
+test_review_and_grading_writes_reject_other_center (exams.test_teacher_dashboard_errors.TeacherDashboardErrorsTests.test_review_and_grading_writes_reject_other_center) ... 2026-12-03 10:44:26,137 WARNING [django.request] [rid=-] Forbidden: /api/exams/evaluation/questions/2/manual/
+2026-12-03 10:44:26,163 WARNING [django.request] [rid=-] Forbidden: /api/exams/evaluation/questions/2/ai/
+2026-12-03 10:44:26,185 WARNING [django.request] [rid=-] Not Found: /api/evaluation/questions/2/feedback/
+ok
+test_single_ai_success_updates_marks_and_progress (exams.test_teacher_dashboard_errors.TeacherDashboardErrorsTests.test_single_ai_success_updates_marks_and_progress) ... 2026-12-03 10:44:26,223 INFO [exams.evaluation_service] [rid=-] AI Evaluation successful for attempt 1, question 1. Score: 4.0
+ok
+test_teacher_cannot_change_shared_evaluation_settings (exams.test_teacher_dashboard_errors.TeacherDashboardErrorsTests.test_teacher_cannot_change_shared_evaluation_settings) ... 2026-12-03 10:44:26,271 WARNING [django.request] [rid=-] Forbidden: /api/exams/evaluation/exams/1/settings/
+ok
+test_unauthenticated_reads_are_denied_without_writes (exams.test_teacher_dashboard_errors.TeacherDashboardErrorsTests.test_unauthenticated_reads_are_denied_without_writes) ... 2026-12-03 10:44:26,301 WARNING [django.request] [rid=-] Unauthorized: /api/exams/exams/
+2026-12-03 10:44:26,319 WARNING [django.request] [rid=-] Unauthorized: /api/exams/attempts/
+2026-12-03 10:44:26,336 WARNING [django.request] [rid=-] Unauthorized: /api/timetable/batches/
+2026-12-03 10:44:26,355 WARNING [django.request] [rid=-] Unauthorized: /api/exams/evaluation/exams/1/progress/
+2026-12-03 10:44:26,372 WARNING [django.request] [rid=-] Unauthorized: /api/exams/evaluation/exams/1/pending/
+2026-12-03 10:44:26,389 WARNING [django.request] [rid=-] Unauthorized: /api/exams/evaluation/exams/1/settings/
+2026-12-03 10:44:26,407 WARNING [django.request] [rid=-] Unauthorized: /api/exams/exams/1/results-dashboard/
+2026-12-03 10:44:26,425 WARNING [django.request] [rid=-] Unauthorized: /api/evaluation/review-attempts/
+2026-12-03 10:44:26,444 WARNING [django.request] [rid=-] Unauthorized: /api/evaluation/attempts/1/questions/
+ok
+test_valid_manual_grade_changes_marks_and_progress (exams.test_teacher_dashboard_errors.TeacherDashboardErrorsTests.test_valid_manual_grade_changes_marks_and_progress) ... ok
+test_final_submission_persists_latest_answer (exams.test_timed_submission.TimedSubmissionTests.test_final_submission_persists_latest_answer) ... ok
+test_server_auto_submit_first_keeps_only_last_autosaved_answer (exams.test_timed_submission.TimedSubmissionTests.test_server_auto_submit_first_keeps_only_last_autosaved_answer) ... 2026-12-03 10:44:26,740 WARNING [django.request] [rid=-] Bad Request: /api/exams/submit-exam/
+ok
+test_bare_mathpix_url_in_question_is_embedded_as_image (exams.tests_question_paper_pdf.QuestionPaperImageTests.test_bare_mathpix_url_in_question_is_embedded_as_image) ... 2026-12-03 10:44:26,798 INFO [exams.pdf_utils] [rid=-] PDF Gen Q21: q_config=False, is_nested=False
+2026-12-03 10:44:26,799 INFO [exams.pdf_utils] [rid=-] PDF Gen Q21: q_structure keys=[], saved_parts count=0
+ok
+test_bare_url_in_mcq_option_is_embedded_as_image (exams.tests_question_paper_pdf.QuestionPaperImageTests.test_bare_url_in_mcq_option_is_embedded_as_image) ... 2026-12-03 10:44:26,904 INFO [exams.pdf_utils] [rid=-] PDF Gen Q21: q_config=False, is_nested=False
+2026-12-03 10:44:26,904 INFO [exams.pdf_utils] [rid=-] PDF Gen Q21: q_structure keys=[], saved_parts count=0
+ok
+test_markdown_image_in_question_still_embedded (exams.tests_question_paper_pdf.QuestionPaperImageTests.test_markdown_image_in_question_still_embedded) ... 2026-12-03 10:44:26,922 INFO [exams.pdf_utils] [rid=-] PDF Gen Q21: q_config=False, is_nested=False
+2026-12-03 10:44:26,922 INFO [exams.pdf_utils] [rid=-] PDF Gen Q21: q_structure keys=[], saved_parts count=0
+ok
+test_drops_answers_when_paper_prints_none (questions.tests_paper_extraction.CleanQuestionTests.test_drops_answers_when_paper_prints_none) ... ok
+test_keeps_stem_that_only_mentions_labels (questions.tests_paper_extraction.CleanQuestionTests.test_keeps_stem_that_only_mentions_labels) ... ok
+test_maps_subject_alias_to_pattern_name (questions.tests_paper_extraction.CleanQuestionTests.test_maps_subject_alias_to_pattern_name) ... ok
+test_prints_answers_ignores_the_word_solution (questions.tests_paper_extraction.CleanQuestionTests.test_prints_answers_ignores_the_word_solution) ... ok
+test_restores_latex_commands_decoded_as_control_characters (questions.tests_paper_extraction.CleanQuestionTests.test_restores_latex_commands_decoded_as_control_characters) ... ok
+test_strips_options_repeated_at_end_of_stem (questions.tests_paper_extraction.CleanQuestionTests.test_strips_options_repeated_at_end_of_stem) ... ok
+test_sub_parts_are_appended_to_stem (questions.tests_paper_extraction.CleanQuestionTests.test_sub_parts_are_appended_to_stem) ... ok
+test_unknown_type_falls_back_to_subjective (questions.tests_paper_extraction.CleanQuestionTests.test_unknown_type_falls_back_to_subjective) ... ok
+test_uses_answer_key_when_printed (questions.tests_paper_extraction.CleanQuestionTests.test_uses_answer_key_when_printed) ... ok
+test_wraps_bare_math_options_so_they_render (questions.tests_paper_extraction.CleanQuestionTests.test_wraps_bare_math_options_so_they_render) ... ok
+test_answer_key_entries_without_questions_are_reported (questions.tests_paper_extraction.ExtractQuestionsTests.test_answer_key_entries_without_questions_are_reported) ... 2026-12-03 10:44:26,946 WARNING [extraction] [rid=-] Extraction check: answer key lists questions that were not extracted: [2]
+ok
+test_empty_ocr_fails_before_calling_gemini (questions.tests_paper_extraction.ExtractQuestionsTests.test_empty_ocr_fails_before_calling_gemini) ... ok
+test_end_to_end (questions.tests_paper_extraction.ExtractQuestionsTests.test_end_to_end) ... ok
+test_http_error_message_is_surfaced (questions.tests_paper_extraction.ExtractQuestionsTests.test_http_error_message_is_surfaced) ... ok
+test_truncated_output_fails_loudly (questions.tests_paper_extraction.ExtractQuestionsTests.test_truncated_output_fails_loudly) ... ok
+test_answer_letter_beyond_options_is_flagged (questions.tests_paper_extraction.ReviewReasonTests.test_answer_letter_beyond_options_is_flagged) ... ok
+test_bracketed_letter_options_are_flagged (questions.tests_paper_extraction.ReviewReasonTests.test_bracketed_letter_options_are_flagged) ... ok
+test_clean_question_has_no_reasons (questions.tests_paper_extraction.ReviewReasonTests.test_clean_question_has_no_reasons) ... ok
+test_duplicate_numbers_within_a_subject_are_flagged (questions.tests_paper_extraction.ReviewReasonTests.test_duplicate_numbers_within_a_subject_are_flagged) ... ok
+test_letter_only_options_are_flagged (questions.tests_paper_extraction.ReviewReasonTests.test_letter_only_options_are_flagged) ... ok
+test_number_missing_from_ocr_is_flagged (questions.tests_paper_extraction.ReviewReasonTests.test_number_missing_from_ocr_is_flagged) ... ok
+test_numeric_options_one_to_four_are_not_pointers (questions.tests_paper_extraction.ReviewReasonTests.test_numeric_options_one_to_four_are_not_pointers) ... ok
+test_unrenderable_math_is_flagged (questions.tests_paper_extraction.ReviewReasonTests.test_unrenderable_math_is_flagged) ... ok
+test_failure_is_recorded_on_the_job (questions.tests_paper_extraction.V3TaskTests.test_failure_is_recorded_on_the_job) ... 2026-12-03 10:44:26,952 ERROR [extraction] [rid=-] V3 extraction job 00000000-0000-0000-0000-000000000001 failed: OCR found no text
+ok
+test_keeps_selected_subjects_and_checks_types_against_the_pattern (questions.tests_paper_extraction.V3TaskTests.test_keeps_selected_subjects_and_checks_types_against_the_pattern) ... 2026-12-03 10:44:26,956 INFO [extraction] [rid=-] V3 extraction job job-1: 2/3 questions kept, 1 flagged for review, model gemini-test, tokens 10+5
+ok
+test_no_question_for_selected_subject_fails_with_a_clear_message (questions.tests_paper_extraction.V3TaskTests.test_no_question_for_selected_subject_fails_with_a_clear_message) ... 2026-12-03 10:44:26,960 ERROR [extraction] [rid=-] V3 extraction job 00000000-0000-0000-0000-000000000001 failed: No questions for Physics were found in the document (1 questions found in other subjects).
+ok
+test_center_admin_creation_parity_and_functional_permissions (accounts.tests_user_password_contract.UserPasswordCreationContractTests.test_center_admin_creation_parity_and_functional_permissions) ... 2026-12-03 10:44:27,824 WARNING [django.request] [rid=-] Forbidden: /api/timetable/superadmin/admins/create/
+DEBUG mode: Skipping credential email for ADM-MAIN-979.
+2026-12-03 10:44:28,990 INFO [accounts.device_session_manager] [rid=-] Created new session for user ca_auto@example.com on device e3b0c442...
+DEBUG mode: Skipping credential email for TCH-MAIN-208.
+DEBUG mode: Skipping credential email for ca_generic.
+ok
+test_cross_db_failure_leaves_no_orphans_or_premature_emails (accounts.tests_user_password_contract.UserPasswordCreationContractTests.test_cross_db_failure_leaves_no_orphans_or_premature_emails) ... 2026-12-03 10:44:31,015 WARNING [django.request] [rid=-] Bad Request: /api/timetable/superadmin/admins/create/
+2026-12-03 10:44:31,504 WARNING [django.request] [rid=-] Bad Request: /api/timetable/superadmin/admins/create/
+2026-12-03 10:44:31,529 WARNING [django.request] [rid=-] Bad Request: /api/auth/users/
+ok
+test_invalid_password_payloads_return_400_without_generation (accounts.tests_user_password_contract.UserPasswordCreationContractTests.test_invalid_password_payloads_return_400_without_generation) ... 2026-12-03 10:44:32,651 WARNING [django.request] [rid=-] Bad Request: /api/auth/users/
+2026-12-03 10:44:32,654 WARNING [django.request] [rid=-] Bad Request: /api/auth/users/
+2026-12-03 10:44:32,657 WARNING [django.request] [rid=-] Bad Request: /api/auth/users/
+2026-12-03 10:44:32,660 WARNING [django.request] [rid=-] Bad Request: /api/auth/users/
+2026-12-03 10:44:32,664 WARNING [django.request] [rid=-] Bad Request: /api/auth/users/
+ok
+test_manual_password_on_auth_users_preserves_exact_password_and_allows_login (accounts.tests_user_password_contract.UserPasswordCreationContractTests.test_manual_password_on_auth_users_preserves_exact_password_and_allows_login) ... 2026-12-03 10:44:35,150 INFO [accounts.device_session_manager] [rid=-] Created new session for user manualstu@example.com on device e3b0c442...
+ok
+test_omitted_password_on_auth_users_generates_unique_credential_and_allows_login (accounts.tests_user_password_contract.UserPasswordCreationContractTests.test_omitted_password_on_auth_users_generates_unique_credential_and_allows_login) ... 2026-12-03 10:44:37,163 INFO [accounts.device_session_manager] [rid=-] Created new session for user autostu@example.com on device e3b0c442...
+ok
+DEBUG mode: Skipping credential email for STF-MAIN-154.
+test_timetable_teacher_and_staff_manual_and_generated_passwords (accounts.tests_user_password_contract.UserPasswordCreationContractTests.test_timetable_teacher_and_staff_manual_and_generated_passwords) ... ok
+test_unauthorized_creation_and_public_register_require_password (accounts.tests_user_password_contract.UserPasswordCreationContractTests.test_unauthorized_creation_and_public_register_require_password) ... 2026-12-03 10:44:40,709 WARNING [django.request] [rid=-] Forbidden: /api/auth/users/
+2026-12-03 10:44:40,713 WARNING [django.request] [rid=-] Bad Request: /api/auth/register/
+ok
+test_cross_institute_and_staff_access_rejected (exams.tests_results_api_hotfix.ExamResultsApiHotfixTests.test_cross_institute_and_staff_access_rejected) ... 2026-12-03 10:44:42,744 WARNING [django.request] [rid=-] Forbidden: /api/exams/attempts/1/results/
+2026-12-03 10:44:42,746 WARNING [django.request] [rid=-] Forbidden: /api/exams/exams/1/results-dashboard/
+2026-12-03 10:44:42,750 WARNING [django.request] [rid=-] Forbidden: /api/exams/attempts/1/results/
+ok
+test_csv_export_format_param_and_formula_sanitization (exams.tests_results_api_hotfix.ExamResultsApiHotfixTests.test_csv_export_format_param_and_formula_sanitization) ... ok
+test_dashboard_ranking_subject_totals_and_pagination (exams.tests_results_api_hotfix.ExamResultsApiHotfixTests.test_dashboard_ranking_subject_totals_and_pagination) ... 2026-12-03 10:44:47,053 WARNING [django.request] [rid=-] Bad Request: /api/exams/exams/5/results-dashboard/
+ok
+test_evaluation_isolation_and_zero_answer_stats (exams.tests_results_api_hotfix.ExamResultsApiHotfixTests.test_evaluation_isolation_and_zero_answer_stats) ... ok
+test_grading_excludes_stale_evaluation_from_another_exam (exams.tests_results_api_hotfix.ExamResultsApiHotfixTests.test_grading_excludes_stale_evaluation_from_another_exam) ... ok
+test_latest_attempt_hides_score_before_exam_end (exams.tests_results_api_hotfix.ExamResultsApiHotfixTests.test_latest_attempt_hides_score_before_exam_end) ... ok
+test_published_analytics_detail_uses_attempt_id_and_preserves_zero (exams.tests_results_api_hotfix.ExamResultsApiHotfixTests.test_published_analytics_detail_uses_attempt_id_and_preserves_zero) ... 2026-12-03 10:44:56,944 WARNING [django.request] [rid=-] Not Found: /api/student-analytics/attempt/14/
+ok
+test_student_gets_own_history_and_cannot_tamper_score (exams.tests_results_api_hotfix.ExamResultsApiHotfixTests.test_student_gets_own_history_and_cannot_tamper_score) ... ok
+test_unpublished_attempt_is_excluded_from_student_analytics (exams.tests_results_api_hotfix.ExamResultsApiHotfixTests.test_unpublished_attempt_is_excluded_from_student_analytics) ... ok
+test_two_db_results_queries_and_numerical_zero_eval (exams.tests_results_api_hotfix.ExamResultsMultiTenantIsolationTests.test_two_db_results_queries_and_numerical_zero_eval) ... ok
+test_early_duplicate_return_restores_previous_tenant_context (questions.tests_v3_tenant_hotfix.V3MultiTenantHotfixTests.test_early_duplicate_return_restores_previous_tenant_context) ... 2026-12-03 10:45:03,700 INFO [extraction] [rid=-] Skipping duplicate V3 extraction for job cac3ffc6-81ed-4933-acc1-f6b3f2168658 (status=completed)
+ok
+test_failed_extraction_marks_tenant_job_failed_even_after_context_clear (questions.tests_v3_tenant_hotfix.V3MultiTenantHotfixTests.test_failed_extraction_marks_tenant_job_failed_even_after_context_clear) ... 2026-12-03 10:45:04,192 ERROR [extraction] [rid=-] V3 extraction job bcb47bab-13c2-434f-96da-244d2cb66e36 failed: OCR empty
+ok
+test_missing_job_restores_previous_tenant_context (questions.tests_v3_tenant_hotfix.V3MultiTenantHotfixTests.test_missing_job_restores_previous_tenant_context) ... 2026-12-03 10:45:04,700 ERROR [extraction] [rid=-] V3 extraction job 00000000-0000-0000-0000-000000000099 failed: ExtractionJob matching query does not exist.
+Traceback (most recent call last):
+  File "C:\Users\Oppen\OneDrive\Desktop\Daasho Exam\ExamApp_BackEnd\.worktrees\release-verification-final\questions\tasks.py", line 53, in extract_questions_v3_task
+    job = ExtractionJob.objects.get(id=UUID(job_id))
+          ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "C:\Users\Oppen\OneDrive\Desktop\Daasho Exam\ExamApp_BackEnd\venv\Lib\site-packages\django\db\models\manager.py", line 87, in manager_method
+    return getattr(self.get_queryset(), name)(*args, **kwargs)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "C:\Users\Oppen\OneDrive\Desktop\Daasho Exam\ExamApp_BackEnd\venv\Lib\site-packages\django\db\models\query.py", line 637, in get
+    raise self.model.DoesNotExist(
+questions.models.ExtractionJob.DoesNotExist: ExtractionJob matching query does not exist.
+ok
+test_on_commit_delays_start_and_rollback_cancels (questions.tests_v3_tenant_hotfix.V3MultiTenantHotfixTests.test_on_commit_delays_start_and_rollback_cancels) ... ok
+test_retry_after_partial_failure_preserves_imported_and_avoids_duplicates (questions.tests_v3_tenant_hotfix.V3MultiTenantHotfixTests.test_retry_after_partial_failure_preserves_imported_and_avoids_duplicates) ... 2026-12-03 10:45:05,785 INFO [extraction] [rid=-] V3 extraction job 5fb0125e-df7a-45fe-a6e3-1e710fe63472: 1/1 questions kept, 0 flagged for review, model gemini-test, tokens 10+5
+ok
+test_simultaneous_duplicate_execution_runs_only_once (questions.tests_v3_tenant_hotfix.V3MultiTenantHotfixTests.test_simultaneous_duplicate_execution_runs_only_once) ... 2026-12-03 10:45:06,431 INFO [extraction] [rid=-] V3 extraction job 93e78b3a-5f02-4745-8281-3e08d4fe3df7: 1/1 questions kept, 0 flagged for review, model gemini-test, tokens 10+5
+2026-12-03 10:45:06,479 INFO [extraction] [rid=-] Skipping duplicate V3 extraction for job 93e78b3a-5f02-4745-8281-3e08d4fe3df7 (status=completed)
+ok
+test_tenant_activation_failure_restores_context (questions.tests_v3_tenant_hotfix.V3MultiTenantHotfixTests.test_tenant_activation_failure_restores_context) ... 2026-12-03 10:45:06,988 ERROR [extraction] [rid=-] V3 extraction job 00000000-0000-0000-0000-000000000099 failed: bad tenant
+Traceback (most recent call last):
+  File "C:\Users\Oppen\OneDrive\Desktop\Daasho Exam\ExamApp_BackEnd\.worktrees\release-verification-final\questions\tasks.py", line 46, in extract_questions_v3_task
+    activate_tenant_db(tenant_db)
+  File "C:\Users\Oppen\AppData\Local\Programs\Python\Python311\Lib\unittest\mock.py", line 1124, in __call__
+    return self._mock_call(*args, **kwargs)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "C:\Users\Oppen\AppData\Local\Programs\Python\Python311\Lib\unittest\mock.py", line 1128, in _mock_call
+    return self._execute_mock_call(*args, **kwargs)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "C:\Users\Oppen\AppData\Local\Programs\Python\Python311\Lib\unittest\mock.py", line 1183, in _execute_mock_call
+    raise effect
+RuntimeError: bad tenant
+ok
+test_tenant_thread_extraction_writes_only_to_tenant_db (questions.tests_v3_tenant_hotfix.V3MultiTenantHotfixTests.test_tenant_thread_extraction_writes_only_to_tenant_db) ... 2026-12-03 10:45:07,615 INFO [extraction] [rid=-] V3 extraction job 440f2d5c-429d-4497-821b-b72cde5b683d: 1/1 questions kept, 0 flagged for review, model gemini-test, tokens 10+5
+ok
+
+----------------------------------------------------------------------
+Ran 81 tests in 44.042s
+
+OK
+Destroying test database for alias 'default' ('file:memorydb_default?mode=memory&cache=shared')...
+
+

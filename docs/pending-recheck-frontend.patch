@@ -1,0 +1,73 @@
+--- a/src/react-app/components/teacher/RecentReviewAttempts.tsx
++++ b/src/react-app/components/teacher/RecentReviewAttempts.tsx
+@@ -28,17 +28,20 @@
+   none: 'No review requested',
+ };
+ 
+-function AttemptQuestions({ attempt, onSaved }: { attempt: ReviewAttempt; onSaved: () => void }) {
++function AttemptQuestions({ attempt, onSaved, awaitingReply }: { attempt: ReviewAttempt; onSaved: () => void; awaitingReply: boolean }) {
+   const { data, loading, error } = useApi<ReviewQuestion[]>(`/evaluation/attempts/${attempt.attempt_id}/questions/`);
+   const [updates, setUpdates] = useState<Record<number, QuestionReview>>({});
+   if (loading) return <p role="status">Loading questions…</p>;
+   if (error) return <p role="alert" className="text-red-700">{error}</p>;
+-  if (!data?.length) return <p>No questions are available for this attempt.</p>;
++  const questions = (data ?? []).filter(
++    (question) => !awaitingReply || (updates[question.id] ?? question).review_status === 'requested'
++  );
++  if (!questions.length) return <p>{awaitingReply ? 'No questions are awaiting a reply.' : 'No questions are available for this attempt.'}</p>;
+ 
+   return (
+     <section className="space-y-3" aria-label={`Questions for ${attempt.student_name}`}>
+       <h3 className="font-semibold text-slate-900">{attempt.exam_name} · {attempt.student_name}</h3>
+-      {data.map((question) => (
++      {questions.map((question) => (
+         <article key={question.id} className="space-y-3 rounded-xl border border-slate-200 bg-white p-4">
+           <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
+             <p className="font-semibold">Question {question.question_number}</p>
+@@ -65,8 +68,9 @@
+   );
+ }
+ 
+-export default function RecentReviewAttempts() {
+-  const { data, loading, error, refetch } = useApi<{ attempts: ReviewAttempt[] }>('/evaluation/review-attempts/');
++export default function RecentReviewAttempts({ awaitingReply = false }: { awaitingReply?: boolean }) {
++  const endpoint = awaitingReply ? '/evaluation/review-attempts/?awaiting_reply=true' : '/evaluation/review-attempts/';
++  const { data, loading, error, refetch } = useApi<{ attempts: ReviewAttempt[] }>(endpoint);
+   const [selectedId, setSelectedId] = useState<number | null>(null);
+   const attempts = data?.attempts ?? [];
+   const selected = attempts.find((attempt) => attempt.attempt_id === selectedId);
+@@ -74,12 +78,12 @@
+   return (
+     <section className="space-y-4 p-4 sm:p-6">
+       <div className="flex items-center justify-between gap-3">
+-        <h2 className="text-lg font-semibold text-slate-900">Recent submitted tests</h2>
++        <h2 className="text-lg font-semibold text-slate-900">{awaitingReply ? 'Awaiting Reply' : 'Recent submitted tests'}</h2>
+         <button type="button" onClick={refetch} disabled={loading} className="rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm font-medium">Refresh</button>
+       </div>
+       {loading && <p role="status">Loading attempts…</p>}
+       {error && <p role="alert" className="text-red-700">{error}</p>}
+-      {!loading && !error && !attempts.length && <p>No submitted attempts are available for review.</p>}
++      {!loading && !error && !attempts.length && <p>{awaitingReply ? 'No recheck requests are awaiting a reply.' : 'No submitted attempts are available for review.'}</p>}
+       {!error && attempts.length > 0 && (
+         <ul className="divide-y divide-slate-200 rounded-xl border border-slate-200 bg-white">
+           {attempts.map((attempt) => (
+@@ -100,7 +104,7 @@
+           ))}
+         </ul>
+       )}
+-      {!error && selected && <AttemptQuestions key={selected.attempt_id} attempt={selected} onSaved={refetch} />}
++      {!error && selected && <AttemptQuestions key={selected.attempt_id} attempt={selected} onSaved={refetch} awaitingReply={awaitingReply} />}
+     </section>
+   );
+ }
+--- a/src/react-app/pages/TeacherEvaluationDashboard.tsx
++++ b/src/react-app/pages/TeacherEvaluationDashboard.tsx
+@@ -486,6 +486,8 @@
+ 
+         {activeTab === 'pending' && (
+           <div className="space-y-6">
++            <RecentReviewAttempts awaitingReply />
++            <h2 className="text-lg font-semibold text-slate-900">Needs Grading</h2>
+             {/* Filters */}
+             <div className="bg-white/80 backdrop-blur-sm rounded-2xl border border-slate-200/60 p-4 shadow-sm">
+               <div className="flex flex-wrap gap-4">

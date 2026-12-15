@@ -2,7 +2,7 @@
 import json
 from unittest import mock
 
-from django.test import SimpleTestCase, override_settings
+from django.test import SimpleTestCase, TestCase, override_settings
 
 from questions.services import paper_extraction as pe
 
@@ -212,3 +212,119 @@ class V3TaskTests(SimpleTestCase):
             with self.assertRaises(pe.PaperExtractionError):
                 extract_questions_v3_task('00000000-0000-0000-0000-000000000001', subjects=['Physics'])
         self.assertIn('No questions for Physics', self.job.mark_failed.call_args.args[0])
+
+
+class CapacityAwareSectionMappingTests(TestCase):
+    """TDD unit, regression & smoke tests for capacity-aware section matching (5Q vs 25Q)."""
+
+    def setUp(self):
+        from django.contrib.auth import get_user_model
+        from accounts.models import Institute
+        from exams.models import Exam
+        from patterns.models import ExamPattern, PatternSection
+        from questions.models import ExtractionJob
+
+        User = get_user_model()
+        self.institute = Institute.objects.create(name='Cap Inst', domain='capinst.local')
+        self.user = User.objects.create_user(
+            username='capadmin', email='capadmin@example.com', password='pass',
+            role='institute_admin', institute=self.institute,
+        )
+        self.pattern = ExamPattern.objects.create(
+            name='JEE PHY 30', institute=self.institute, created_by=self.user,
+            total_questions=30, total_duration=35, total_marks=120,
+        )
+        self.sec_mcq = PatternSection.objects.create(
+            pattern=self.pattern, name='Multiple Choice Questions', subject='Physics',
+            question_type='single_mcq', start_question=1, end_question=5,
+            marks_per_question=4, negative_marking=0, order=1,
+        )
+        self.sec_rest = PatternSection.objects.create(
+            pattern=self.pattern, name='Rest Questions', subject='Physics',
+            question_type='single_mcq', start_question=6, end_question=30,
+            marks_per_question=4, negative_marking=0, order=2,
+        )
+        from django.utils import timezone
+        from datetime import timedelta
+        now = timezone.now()
+        self.exam = Exam.objects.create(
+            title='New Grade EeE', institute=self.institute, created_by=self.user,
+            pattern=self.pattern, start_date=now, end_date=now + timedelta(hours=2),
+            duration_minutes=35,
+        )
+        self.job = ExtractionJob.objects.create(
+            exam=self.exam, pattern=self.pattern, created_by=self.user,
+            file_path='physics.pdf', file_name='physics.pdf', file_size=1024,
+        )
+
+    def _fake_questions(self, count):
+        return [
+            {'number': i, 'subject': 'Physics', 'type': 'single_mcq', 'stem': f'Q{i}',
+             'options': ['A', 'B', 'C', 'D'], 'answer': 'A', 'review': []}
+            for i in range(1, count + 1)
+        ]
+
+    def test_unit_25_questions_match_rest_section_even_when_both_open(self):
+        from questions.models import ExtractedQuestion
+        from questions.tasks import extract_questions_v3_task
+
+        result = pe.ExtractionResult(questions=self._fake_questions(25), model='gemini-test')
+        with mock.patch.object(pe, 'extract_questions', return_value=result):
+            extract_questions_v3_task(str(self.job.id))
+
+        assigned = list(
+            ExtractedQuestion.objects.filter(job=self.job).order_by('paper_question_number')
+            .values_list('suggested_section_id', flat=True)
+        )
+        self.assertEqual(len(assigned), 25)
+        self.assertTrue(all(sid == self.sec_rest.id for sid in assigned), set(assigned))
+
+    def test_unit_5_questions_match_first_section_when_open(self):
+        from questions.models import ExtractedQuestion
+        from questions.tasks import extract_questions_v3_task
+
+        result = pe.ExtractionResult(questions=self._fake_questions(5), model='gemini-test')
+        with mock.patch.object(pe, 'extract_questions', return_value=result):
+            extract_questions_v3_task(str(self.job.id))
+
+        assigned = list(
+            ExtractedQuestion.objects.filter(job=self.job).order_by('paper_question_number')
+            .values_list('suggested_section_id', flat=True)
+        )
+        self.assertEqual(len(assigned), 5)
+        self.assertTrue(all(sid == self.sec_mcq.id for sid in assigned), set(assigned))
+
+    def test_regression_and_smoke_5q_then_25q_fills_exam_30_of_30(self):
+        from questions.models import ExtractedQuestion, Question
+        from questions.services.bulk_import import BulkImportService
+        from questions.tasks import extract_questions_v3_task
+
+        # Pre-fill first section (Q1..Q5) with 5 questions
+        for i in range(1, 6):
+            Question.objects.create(
+                exam=self.exam, institute=self.institute, created_by=self.user,
+                pattern_section_id=self.sec_mcq.id, subject='Physics',
+                question_type='single_mcq', question_text=f'Existing Q{i}',
+                options=['A', 'B', 'C', 'D'], correct_answer='A',
+                marks=4, question_number=i,
+            )
+
+        # Now extract 25-question PDF (numbered 1..25) -> must all route to Rest Questions (Q6..Q30)
+        result = pe.ExtractionResult(questions=self._fake_questions(25), model='gemini-test')
+        with mock.patch.object(pe, 'extract_questions', return_value=result):
+            extract_questions_v3_task(str(self.job.id))
+
+        eqs = list(ExtractedQuestion.objects.filter(job=self.job).order_by('paper_question_number'))
+        self.assertEqual(len(eqs), 25)
+        self.assertTrue(all(eq.suggested_section_id == self.sec_rest.id for eq in eqs))
+
+        # Smoke: import all 25 via BulkImportService (even without explicit section_id)
+        mappings = [
+            {'extracted_question_id': eq.id, 'subject': 'Physics', 'section_id': eq.suggested_section_id}
+            for eq in eqs
+        ]
+        summary = BulkImportService().import_questions(self.job.id, mappings)
+        self.assertEqual(summary['imported_count'], 25)
+        self.assertEqual(Question.objects.filter(exam=self.exam, pattern_section_id=self.sec_mcq.id).count(), 5)
+        self.assertEqual(Question.objects.filter(exam=self.exam, pattern_section_id=self.sec_rest.id).count(), 25)
+        self.assertEqual(Question.objects.filter(exam=self.exam).count(), 30)

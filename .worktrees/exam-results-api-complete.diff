@@ -1,0 +1,1962 @@
+diff --git a/exams/evaluation_service.py b/exams/evaluation_service.py
+index dd56b27..893b591 100644
+--- a/exams/evaluation_service.py
++++ b/exams/evaluation_service.py
+@@ -5,6 +5,7 @@ from typing import Dict, List, Tuple, Optional
+ from django.utils import timezone
+ from django.db import transaction
+ from django.conf import settings
++from rest_framework.exceptions import APIException
+ import google.generativeai as genai
+ import logging
+ 
+@@ -18,6 +19,12 @@ from .models import ExamAttempt, QuestionEvaluation, EvaluationBatch, Evaluation
+ from questions.models import Question
+ 
+ 
++class ScoringIntegrityError(APIException):
++    status_code = 409
++    default_detail = 'The evaluated marks do not match the configured exam paper.'
++    default_code = 'scoring_integrity_error'
++
++
+ class EvaluationService:
+     """Service class for handling different types of question evaluation"""
+     
+@@ -42,7 +49,7 @@ class EvaluationService:
+     
+     def evaluate_attempt(self, answers: Dict[str, str]) -> Dict:
+         """Main method to evaluate an exam attempt"""
+-        with transaction.atomic():
++        with transaction.atomic(using=self.attempt._state.db):
+             # Create evaluation progress if it doesn't exist
+             progress, _ = EvaluationProgress.objects.get_or_create(exam=self.exam)
+             
+@@ -95,12 +102,14 @@ class EvaluationService:
+                 })
+ 
+                 # Try to get answer by question ID first (most reliable), then by question number
+-                answer_data = answers.get(str(question.id)) or answers.get(str(question_number))
++                answer_data = answers.get(str(question.id))
++                if answer_data is None:
++                    answer_data = answers.get(str(question_number))
+                 
+                 # Extract actual answer from the data
+                 if isinstance(answer_data, dict) and 'answer' in answer_data:
+                     student_answer = str(answer_data['answer'])
+-                elif answer_data:
++                elif answer_data is not None:
+                     student_answer = str(answer_data)
+                 else:
+                     student_answer = ''
+@@ -219,6 +228,7 @@ class EvaluationService:
+ 
+                 add_questions(
+                     Question.objects.filter(
++                        exam=self.exam,
+                         pattern_section_id=section.id
+                     ).order_by('question_number_in_pattern', 'question_number', 'id'),
+                     marks=marks, negative=negative
+@@ -520,17 +530,31 @@ class EvaluationService:
+         )
+         return batch
+     
++    def percentage_for_score(self, score):
++        maximum = self.exam.total_marks
++        if not maximum and self.exam.pattern_id:
++            maximum = self.exam.pattern.total_marks
++        if not maximum or score > maximum:
++            raise ScoringIntegrityError()
++        return float(Decimal(str(score)) / Decimal(str(maximum)) * 100)
++
+     def _calculate_final_score(self) -> float:
+         """Calculate final score for the attempt"""
+-        total_marks = 0
+-        obtained_marks = 0
+-        
+-        for q_eval in QuestionEvaluation.objects.filter(attempt=self.attempt):
+-            total_marks += float(q_eval.max_marks)
+-            obtained_marks += float(q_eval.marks_obtained)
+-        
+-        return obtained_marks if total_marks > 0 else 0
+-    
++        questions = self._get_exam_questions()
++        eligible = QuestionEvaluation.objects.using(self.attempt._state.db).filter(
++            attempt_id=self.attempt.id, question_id__in=[question.id for question in questions],
++        )
++        obtained = Decimal('0')
++        for evaluation in eligible:
++            config = self.question_configs[evaluation.question_id]
++            allocated = Decimal(str(config['marks']))
++            if evaluation.max_marks != allocated or evaluation.marks_obtained > allocated:
++                raise ScoringIntegrityError()
++            if evaluation.evaluation_status != 'pending':
++                obtained += evaluation.marks_obtained
++        self.percentage_for_score(obtained)
++        return float(obtained)
++
+     def evaluate_with_ai(self, question_evaluation: QuestionEvaluation) -> Dict:
+         """Evaluate subjective questions using Google Gemini AI"""
+         if not hasattr(settings, 'GEMINI_API_KEY') or not settings.GEMINI_API_KEY:
+@@ -603,7 +627,7 @@ class EvaluationService:
+         STUDENT ACTUAL ANSWER:
+         {processed_answer}
+         
+-        MAXIMUM MARKS POSSIBLE: {question.marks}
++        MAXIMUM MARKS POSSIBLE: {question_evaluation.max_marks}
+         
+         EVALUATION REQUIREMENTS:
+         1. Compare the student's answer against the reference solution/criteria.
+@@ -613,7 +637,7 @@ class EvaluationService:
+         
+         OUTPUT FORMAT (Return strictly JSON):
+         {{
+-            "marks_obtained": <float between 0 and {question.marks}>,
++            "marks_obtained": <float between 0 and {question_evaluation.max_marks}>,
+             "is_correct": <boolean, true if marks >= 50% of max>,
+             "feedback": "<short string>",
+             "confidence": <float between 0 and 1>
+@@ -639,7 +663,7 @@ class EvaluationService:
+             confidence = float(result.get('confidence', 0.9))
+             
+             # Clamp marks
+-            marks = max(0, min(marks, float(question.marks)))
++            marks = max(0, min(marks, float(question_evaluation.max_marks)))
+             
+             # Update question evaluation record
+             question_evaluation.marks_obtained = Decimal(str(marks))
+diff --git a/exams/evaluation_views.py b/exams/evaluation_views.py
+index a86beb0..481527f 100644
+--- a/exams/evaluation_views.py
++++ b/exams/evaluation_views.py
+@@ -7,7 +7,8 @@ from django.db import transaction
+ from django.utils import timezone
+ 
+ from .models import Exam, ExamAttempt, QuestionEvaluation, EvaluationBatch, EvaluationSettings, EvaluationProgress
+-from .evaluation_service import EvaluationService
++from .evaluation_service import EvaluationService, ScoringIntegrityError
++from .result_helpers import can_access_attempt_result, can_access_exam_results, is_result_hidden_for_user
+ from .serializers import (
+     QuestionEvaluationSerializer, 
+     EvaluationBatchSerializer, 
+@@ -23,31 +24,23 @@ def evaluate_exam_attempt(request, attempt_id):
+     try:
+         attempt = get_object_or_404(ExamAttempt, id=attempt_id)
+         
+-        # Check permissions
+-        user = request.user
+-        if user.role in ['student', 'STUDENT'] and attempt.student != user:
+-            return Response({'error': 'Access denied'}, status=status.HTTP_403_FORBIDDEN)
+-        
+-        if not user.can_manage_exams() and attempt.student != user:
++        if not can_access_exam_results(request.user, attempt.exam):
+             return Response({'error': 'Access denied'}, status=status.HTTP_403_FORBIDDEN)
+-        
++
+         # Get answers from request
+         answers = request.data.get('answers', {})
+         if not answers:
+             return Response({'error': 'No answers provided'}, status=status.HTTP_400_BAD_REQUEST)
+         
+-        # Initialize evaluation service
+-        evaluation_service = EvaluationService(attempt)
+-        
+-        # Perform evaluation
+-        evaluation_result = evaluation_service.evaluate_attempt(answers)
+-        
+-        # Update attempt with final score
+-        final_score = evaluation_result['final_score']
+-        attempt.score = final_score
+-        attempt.percentage = (final_score / attempt.exam.total_marks) * 100 if attempt.exam.total_marks > 0 else 0
+-        attempt.save()
+-        
++        with transaction.atomic(using=attempt._state.db):
++            attempt = ExamAttempt.objects.using(attempt._state.db).select_for_update().get(pk=attempt.pk)
++            evaluation_service = EvaluationService(attempt)
++            evaluation_result = evaluation_service.evaluate_attempt(answers)
++            final_score = evaluation_result['final_score']
++            attempt.score = final_score
++            attempt.percentage = evaluation_service.percentage_for_score(final_score)
++            attempt.save(update_fields=['score', 'percentage'])
++
+         return Response({
+             'success': True,
+             'message': 'Evaluation completed successfully',
+@@ -56,6 +49,8 @@ def evaluate_exam_attempt(request, attempt_id):
+             'percentage': attempt.percentage
+         })
+         
++    except ScoringIntegrityError:
++        raise
+     except Exception as e:
+         return Response({
+             'error': f'Evaluation failed: {str(e)}'
+@@ -91,14 +86,11 @@ def get_question_evaluations(request, attempt_id):
+     try:
+         attempt = get_object_or_404(ExamAttempt, id=attempt_id)
+         
+-        # Check permissions
+-        user = request.user
+-        if user.role in ['student', 'STUDENT'] and attempt.student != user:
++        if not can_access_attempt_result(request.user, attempt):
+             return Response({'error': 'Access denied'}, status=status.HTTP_403_FORBIDDEN)
+-        
+-        if not user.can_manage_exams() and attempt.student != user:
+-            return Response({'error': 'Access denied'}, status=status.HTTP_403_FORBIDDEN)
+-        
++        if is_result_hidden_for_user(request.user, attempt.exam):
++            return Response({'status': 'hidden', 'available_at': attempt.exam.end_date})
++
+         question_evaluations = QuestionEvaluation.objects.filter(attempt=attempt).order_by('question_number')
+         serializer = QuestionEvaluationSerializer(question_evaluations, many=True)
+         
+@@ -119,7 +111,7 @@ def manual_evaluate_question(request, evaluation_id):
+         
+         # Check permissions
+         user = request.user
+-        if not user.can_manage_exams() or question_eval.attempt.exam.institute != user.institute:
++        if not can_access_exam_results(user, question_eval.attempt.exam):
+             return Response({'error': 'Access denied'}, status=status.HTTP_403_FORBIDDEN)
+         
+         # Get evaluation data
+@@ -134,7 +126,8 @@ def manual_evaluate_question(request, evaluation_id):
+             }, status=status.HTTP_400_BAD_REQUEST)
+         
+         # Update evaluation
+-        with transaction.atomic():
++        with transaction.atomic(using=question_eval._state.db):
++            ExamAttempt.objects.using(question_eval._state.db).select_for_update().get(pk=question_eval.attempt_id)
+             question_eval.marks_obtained = marks_obtained
+             question_eval.is_correct = is_correct
+             question_eval.evaluation_status = 'manually_evaluated'
+@@ -154,7 +147,7 @@ def manual_evaluate_question(request, evaluation_id):
+             evaluation_service = EvaluationService(attempt)
+             final_score = evaluation_service._calculate_final_score()
+             attempt.score = final_score
+-            attempt.percentage = (final_score / attempt.exam.total_marks) * 100 if attempt.exam.total_marks > 0 else 0
++            attempt.percentage = evaluation_service.percentage_for_score(final_score)
+             attempt.save()
+         
+         return Response({
+@@ -163,6 +156,8 @@ def manual_evaluate_question(request, evaluation_id):
+             'evaluation': QuestionEvaluationSerializer(question_eval).data
+         })
+         
++    except ScoringIntegrityError:
++        raise
+     except Exception as e:
+         return Response({
+             'error': f'Manual evaluation failed: {str(e)}'
+@@ -178,7 +173,7 @@ def ai_evaluate_question(request, evaluation_id):
+         
+         # Check permissions
+         user = request.user
+-        if not user.can_manage_exams() or question_eval.attempt.exam.institute != user.institute:
++        if not can_access_exam_results(user, question_eval.attempt.exam):
+             return Response({'error': 'Access denied'}, status=status.HTTP_403_FORBIDDEN)
+         
+         # Check if AI evaluation is enabled
+@@ -188,23 +183,24 @@ def ai_evaluate_question(request, evaluation_id):
+                 'error': 'AI evaluation is not enabled for this exam'
+             }, status=status.HTTP_400_BAD_REQUEST)
+         
+-        # Perform AI evaluation
+-        attempt = question_eval.attempt
+-        evaluation_service = EvaluationService(attempt)
+-        ai_result = evaluation_service.evaluate_with_ai(question_eval)
+-        
+-        if ai_result['success']:
+-            # Update evaluation progress
+-            progress = EvaluationProgress.objects.get(exam=question_eval.attempt.exam)
+-            progress.ai_evaluated += 1
+-            progress.pending_evaluation -= 1
+-            progress.save()
++        with transaction.atomic(using=question_eval._state.db):
++            attempt = ExamAttempt.objects.using(question_eval._state.db).select_for_update().get(pk=question_eval.attempt_id)
++            # Perform AI evaluation
++            evaluation_service = EvaluationService(attempt)
++            ai_result = evaluation_service.evaluate_with_ai(question_eval)
++
++            if ai_result['success']:
++                # Update evaluation progress
++                progress = EvaluationProgress.objects.get(exam=question_eval.attempt.exam)
++                progress.ai_evaluated += 1
++                progress.pending_evaluation -= 1
++                progress.save()
+             
+-            # Update attempt score
+-            final_score = evaluation_service._calculate_final_score()
+-            attempt.score = final_score
+-            attempt.percentage = (final_score / attempt.exam.total_marks) * 100 if attempt.exam.total_marks > 0 else 0
+-            attempt.save()
++                # Update attempt score
++                final_score = evaluation_service._calculate_final_score()
++                attempt.score = final_score
++                attempt.percentage = evaluation_service.percentage_for_score(final_score)
++                attempt.save()
+         
+         return Response({
+             'success': ai_result['success'],
+@@ -213,6 +209,8 @@ def ai_evaluate_question(request, evaluation_id):
+             'evaluation': QuestionEvaluationSerializer(question_eval).data
+         })
+         
++    except ScoringIntegrityError:
++        raise
+     except Exception as e:
+         return Response({
+             'error': f'AI evaluation failed: {str(e)}'
+diff --git a/exams/serializers.py b/exams/serializers.py
+index c71abb1..12ad823 100644
+--- a/exams/serializers.py
++++ b/exams/serializers.py
+@@ -337,7 +337,7 @@ class ExamCreateSerializer(serializers.ModelSerializer):
+ 
+ 
+ class ExamAttemptSerializer(serializers.ModelSerializer):
+-    student_name = serializers.CharField(source='student.get_full_name', read_only=True)
++    student_name = serializers.SerializerMethodField()
+     exam_title = serializers.CharField(source='exam.title', read_only=True)
+     exam = ExamSerializer(read_only=True)  # Include full exam object
+     is_completed = serializers.ReadOnlyField()
+@@ -358,7 +358,21 @@ class ExamAttemptSerializer(serializers.ModelSerializer):
+             'has_audio_activity', 'has_face_violation', 'has_multiple_faces', 'has_looking_away', 'has_tab_switch',
+             'created_at', 'updated_at'
+         ]
+-        read_only_fields = ['id', 'student', 'created_at', 'updated_at']
++        read_only_fields = [
++            'id', 'student', 'attempt_number', 'status', 'started_at', 'submitted_at',
++            'time_spent', 'score', 'percentage', 'rank', 'ip_address', 'violations_count',
++            'proctoring_enabled', 'max_violations_allowed', 'fullscreen_required',
++            'created_at', 'updated_at'
++        ]
++
++    def get_student_name(self, obj):
++        users_by_id = self.context.get('users_by_id')
++        if users_by_id is not None:
++            user = users_by_id.get(obj.student_id)
++            return user.get_full_name() if user else ''
++        from accounts.models import User
++        user = User.objects.using('default').filter(id=obj.student_id).first()
++        return user.get_full_name() if user else ''
+ 
+     def get_has_audio_activity(self, obj):
+         return obj.violations.filter(violation_type__in=['audio_noise', 'audio_voice_detected']).exists()
+diff --git a/exams/student_analytics_urls.py b/exams/student_analytics_urls.py
+index 1f9a35c..4c01b95 100644
+--- a/exams/student_analytics_urls.py
++++ b/exams/student_analytics_urls.py
+@@ -3,7 +3,7 @@ from . import student_analytics_views
+ 
+ urlpatterns = [
+     path('overview/', student_analytics_views.student_analytics_overview, name='student_analytics_overview'),
+-    path('exam/<int:exam_id>/', student_analytics_views.student_exam_analytics, name='student_exam_analytics'),
++    path('exam/<int:attempt_id>/', student_analytics_views.student_exam_analytics, name='student_exam_analytics'),
+     path('trends/', student_analytics_views.student_performance_trends, name='student_performance_trends'),
+     path('weak-areas/', student_analytics_views.student_weak_areas, name='student_weak_areas'),
+     path('achievements/', student_analytics_views.student_achievements, name='student_achievements'),
+diff --git a/exams/student_analytics_views.py b/exams/student_analytics_views.py
+index b2f1a28..db2a231 100644
+--- a/exams/student_analytics_views.py
++++ b/exams/student_analytics_views.py
+@@ -2,15 +2,13 @@ from rest_framework.decorators import api_view, permission_classes
+ from rest_framework.permissions import IsAuthenticated
+ from rest_framework.response import Response
+ from rest_framework import status
+-from django.db.models import Avg, Count, Sum, Q, F, Max, Min
++from django.db.models import Avg, Count, Sum, F, Max, Min
+ from django.utils import timezone
+ from datetime import timedelta
+-from decimal import Decimal
+ import statistics
+ 
+-from .models import ExamAttempt, Exam, QuestionEvaluation, EvaluationProgress
+-from questions.models import Question
+-from accounts.models import User
++from .models import ExamAttempt, QuestionEvaluation
++from .result_helpers import is_result_hidden_for_user, published_graded_attempts
+ 
+ 
+ @api_view(['GET'])
+@@ -26,53 +24,35 @@ def student_analytics_overview(request):
+     attempts = ExamAttempt.objects.filter(student=user, status__in=['submitted', 'auto_submitted'])
+     
+     # Basic statistics
+-    total_exams_attempted = attempts.count()
+-    total_exams_passed = attempts.filter(percentage__gte=40).count()  # 40% passing threshold
+-    average_score = attempts.aggregate(avg=Avg('percentage'))['avg'] or 0
+-    highest_score = attempts.aggregate(max=Max('percentage'))['max'] or 0
+-    lowest_score = attempts.aggregate(min=Min('percentage'))['min'] or 0
++    graded = published_graded_attempts(attempts)
++    total_attempts = attempts.count()
++    total_exams_attempted = attempts.values('exam_id').distinct().count()
++    graded_count = graded.count()
++    total_exams_passed = graded.filter(percentage__gte=40).count()  # 40% passing threshold
++    average_score = graded.aggregate(avg=Avg('percentage'))['avg']
++    highest_score = graded.aggregate(max=Max('percentage'))['max']
++    lowest_score = graded.aggregate(min=Min('percentage'))['min']
+     
+     # Performance trends
+-    recent_attempts = attempts.order_by('-submitted_at')[:5]
++    recent_attempts = graded.order_by('-submitted_at', '-id')[:5]
+     performance_trend = []
+     for attempt in recent_attempts:
+         performance_trend.append({
+             'exam_title': attempt.exam.title,
+             'score': float(attempt.percentage or 0),
+             'date': attempt.submitted_at.isoformat(),
+-            'exam_id': attempt.exam.id
++            'exam_id': attempt.exam_id,
++            'attempt_id': attempt.id
+         })
+     
+-    # Subject-wise performance (using exam title as subject for now)
+-    subject_performance = {}
+-    for attempt in attempts:
+-        exam = attempt.exam
+-        # Use exam title as subject since ExamPattern doesn't have subject field
+-        subject = exam.title
+-        if subject not in subject_performance:
+-            subject_performance[subject] = {
+-                'total_exams': 0,
+-                'total_score': 0,
+-                'highest_score': 0,
+-                'lowest_score': 100
+-            }
+-        
+-        subject_performance[subject]['total_exams'] += 1
+-        subject_performance[subject]['total_score'] += float(attempt.percentage or 0)
+-        subject_performance[subject]['highest_score'] = max(
+-            subject_performance[subject]['highest_score'], 
+-            float(attempt.percentage or 0)
+-        )
+-        subject_performance[subject]['lowest_score'] = min(
+-            subject_performance[subject]['lowest_score'], 
+-            float(attempt.percentage or 0)
+-        )
+-    
+-    # Calculate averages for subjects
+-    for subject in subject_performance:
+-        data = subject_performance[subject]
+-        data['average_score'] = data['total_score'] / data['total_exams']
+-    
++    exam_performance = []
++    for row in graded.values('exam_id', 'exam__title').annotate(
++        total_attempts=Count('id'), average_score=Avg('percentage'),
++        highest_score=Max('percentage'), lowest_score=Min('percentage'),
++    ).order_by('exam_id'):
++        row['exam_title'] = row.pop('exam__title')
++        exam_performance.append(row)
++
+     # Time analysis
+     time_analysis = {
+         'average_time_spent': attempts.aggregate(avg=Avg('time_spent'))['avg'] or 0,
+@@ -81,10 +61,10 @@ def student_analytics_overview(request):
+         'least_efficient_exam': None
+     }
+     
+-    if attempts.exists():
++    if graded.exists():
+         # Find most and least efficient exams (score per minute)
+         efficiency_data = []
+-        for attempt in attempts:
++        for attempt in graded:
+             if attempt.time_spent > 0:
+                 efficiency = float(attempt.percentage or 0) / (attempt.time_spent / 60)  # score per minute
+                 efficiency_data.append({
+@@ -111,37 +91,44 @@ def student_analytics_overview(request):
+     
+     # Recent activity
+     recent_activity = []
+-    for attempt in attempts.order_by('-submitted_at')[:10]:
++    recent_completed = list(attempts.order_by('-submitted_at', '-id')[:10])
++    graded_ids = set(graded.filter(pk__in=[attempt.pk for attempt in recent_completed]).values_list('pk', flat=True))
++    for attempt in recent_completed:
+         recent_activity.append({
+             'type': 'exam_completed',
+             'exam_title': attempt.exam.title,
+-            'score': float(attempt.percentage or 0),
++            'score': float(attempt.percentage) if attempt.id in graded_ids else None,
+             'date': attempt.submitted_at.isoformat(),
+-            'exam_id': attempt.exam.id,
++            'exam_id': attempt.exam_id,
++            'attempt_id': attempt.id,
+             'violations': attempt.violations_count
+         })
+     
+     # Performance categories
+     performance_categories = {
+-        'excellent': attempts.filter(percentage__gte=80).count(),
+-        'good': attempts.filter(percentage__gte=60, percentage__lt=80).count(),
+-        'average': attempts.filter(percentage__gte=40, percentage__lt=60).count(),
+-        'needs_improvement': attempts.filter(percentage__lt=40).count()
++        'excellent': graded.filter(percentage__gte=80).count(),
++        'good': graded.filter(percentage__gte=60, percentage__lt=80).count(),
++        'average': graded.filter(percentage__gte=40, percentage__lt=60).count(),
++        'needs_improvement': graded.filter(percentage__lt=40).count()
+     }
+     
+     return Response({
+         'overview': {
+             'total_exams_attempted': total_exams_attempted,
+-            'total_exams_passed': total_exams_passed,
+-            'pass_percentage': (total_exams_passed / total_exams_attempted * 100) if total_exams_attempted > 0 else 0,
+-            'average_score': round(average_score, 2),
+-            'highest_score': round(highest_score, 2),
+-            'lowest_score': round(lowest_score, 2),
+-            'current_rank': 1,  # TODO: Implement ranking system
++            'total_exams_passed': graded.filter(percentage__gte=40).values('exam_id').distinct().count(),
++            'total_attempts': total_attempts,
++            'graded_attempts': graded_count,
++            'passed_attempts': total_exams_passed,
++            'pass_percentage': (total_exams_passed / graded_count * 100) if graded_count else None,
++            'average_score': round(average_score, 2) if average_score is not None else None,
++            'highest_score': round(highest_score, 2) if highest_score is not None else None,
++            'lowest_score': round(lowest_score, 2) if lowest_score is not None else None,
++            'current_rank': None,
+             'total_violations': violation_stats['total_violations']
+         },
+         'performance_trend': performance_trend,
+-        'subject_performance': subject_performance,
++        'subject_performance': {},
++        'exam_performance': exam_performance,
+         'time_analysis': time_analysis,
+         'violation_stats': violation_stats,
+         'recent_activity': recent_activity,
+@@ -151,18 +138,28 @@ def student_analytics_overview(request):
+ 
+ @api_view(['GET'])
+ @permission_classes([IsAuthenticated])
+-def student_exam_analytics(request, exam_id):
++def student_exam_analytics(request, attempt_id):
+     """Get detailed analytics for a specific exam attempt"""
+     if request.user.role not in ['student', 'STUDENT']:
+         return Response({'error': 'Access denied'}, status=status.HTTP_403_FORBIDDEN)
+     
+     try:
+-        attempt = ExamAttempt.objects.get(id=exam_id, student=request.user)
++        attempt = ExamAttempt.objects.select_related('exam').get(id=attempt_id, student_id=request.user.id)
+     except ExamAttempt.DoesNotExist:
+         return Response({'error': 'Exam attempt not found'}, status=status.HTTP_404_NOT_FOUND)
+     
++    if is_result_hidden_for_user(request.user, attempt.exam):
++        return Response({'status': 'hidden', 'attempt_id': attempt.id,
++                         'exam_id': attempt.exam_id, 'available_at': attempt.exam.end_date})
++    if attempt.status not in ('submitted', 'auto_submitted'):
++        return Response({'status': attempt.status, 'attempt_id': attempt.id,
++                         'exam_id': attempt.exam_id})
++    if not published_graded_attempts(ExamAttempt.objects.filter(pk=attempt.pk)).exists():
++        return Response({'status': 'pending', 'attempt_id': attempt.id,
++                         'exam_id': attempt.exam_id})
++
+     # Get question evaluations
+-    question_evals = QuestionEvaluation.objects.filter(attempt=attempt)
++    question_evals = QuestionEvaluation.objects.filter(attempt=attempt, question__exam_id=attempt.exam_id).select_related('question')
+     
+     # Question-wise analysis
+     question_analysis = []
+@@ -182,8 +179,8 @@ def student_exam_analytics(request, exam_id):
+     
+     # Performance metrics
+     total_questions = question_evals.count()
+-    correct_answers = question_evals.filter(is_correct=True).count()
+-    incorrect_answers = question_evals.filter(is_correct=False).count()
++    correct_answers = question_evals.filter(is_answered=True, is_correct=True).count()
++    incorrect_answers = question_evals.filter(is_answered=True, is_correct=False).count()
+     unattempted = total_questions - question_evals.filter(is_answered=True).count()
+     
+     # Time analysis
+@@ -192,9 +189,9 @@ def student_exam_analytics(request, exam_id):
+     
+     # Difficulty analysis
+     difficulty_analysis = {
+-        'easy': question_evals.filter(question__difficulty_level='easy').count(),
+-        'medium': question_evals.filter(question__difficulty_level='medium').count(),
+-        'hard': question_evals.filter(question__difficulty_level='hard').count()
++        'easy': question_evals.filter(question__difficulty='easy').count(),
++        'medium': question_evals.filter(question__difficulty='medium').count(),
++        'hard': question_evals.filter(question__difficulty='hard').count()
+     }
+     
+     # Performance by question type
+@@ -210,7 +207,7 @@ def student_exam_analytics(request, exam_id):
+             }
+         
+         type_performance[q_type]['total'] += 1
+-        if qe.is_correct:
++        if qe.is_answered and qe.is_correct:
+             type_performance[q_type]['correct'] += 1
+         elif qe.is_answered:
+             type_performance[q_type]['incorrect'] += 1
+@@ -276,6 +273,8 @@ def student_performance_trends(request):
+         submitted_at__gte=start_date
+     ).order_by('submitted_at')
+     
++    attempts = published_graded_attempts(attempts)
++
+     # Daily performance
+     daily_performance = {}
+     for attempt in attempts:
+@@ -351,18 +350,17 @@ def student_weak_areas(request):
+     
+     user = request.user
+     
+-    # Get all question evaluations for this student
++    attempts = published_graded_attempts(ExamAttempt.objects.filter(
++        student_id=user.id, status__in=('submitted', 'auto_submitted'),
++    ))
+     question_evals = QuestionEvaluation.objects.filter(
+-        attempt__student=user,
+-        attempt__status__in=['submitted', 'auto_submitted']
+-    )
+-    
+-    # Analyze by subject (using exam title as subject)
++        attempt_id__in=attempts.values('pk'), question__exam_id=F('attempt__exam_id')
++    ).select_related('question')
++
++    # Analyze by question subject
+     subject_analysis = {}
+     for qe in question_evals:
+-        exam = qe.attempt.exam
+-        # Use exam title as subject since ExamPattern doesn't have subject field
+-        subject = exam.title
++        subject = qe.question.subject
+         if subject not in subject_analysis:
+             subject_analysis[subject] = {
+                 'total_questions': 0,
+@@ -374,7 +372,7 @@ def student_weak_areas(request):
+             }
+         
+         subject_analysis[subject]['total_questions'] += 1
+-        if qe.is_correct:
++        if qe.is_answered and qe.is_correct:
+             subject_analysis[subject]['correct_answers'] += 1
+         elif qe.is_answered:
+             subject_analysis[subject]['incorrect_answers'] += 1
+@@ -418,7 +416,7 @@ def student_weak_areas(request):
+             }
+         
+         type_analysis[q_type]['total_questions'] += 1
+-        if qe.is_correct:
++        if qe.is_answered and qe.is_correct:
+             type_analysis[q_type]['correct_answers'] += 1
+         elif qe.is_answered:
+             type_analysis[q_type]['incorrect_answers'] += 1
+@@ -532,7 +530,8 @@ def student_achievements(request):
+         })
+     
+     # Score achievements
+-    high_scores = attempts.filter(percentage__gte=90)
++    graded = published_graded_attempts(attempts)
++    high_scores = graded.filter(percentage__gte=90)
+     if high_scores.exists():
+         achievements.append({
+             'id': 'excellent_performer',
+@@ -543,7 +542,7 @@ def student_achievements(request):
+             'rarity': 'rare'
+         })
+     
+-    perfect_scores = attempts.filter(percentage=100)
++    perfect_scores = graded.filter(percentage=100)
+     if perfect_scores.exists():
+         achievements.append({
+             'id': 'perfect_score',
+@@ -555,7 +554,7 @@ def student_achievements(request):
+         })
+     
+     # Consistency achievements
+-    recent_attempts = attempts.order_by('-submitted_at')[:5]
++    recent_attempts = graded.order_by('-submitted_at', '-id')[:5]
+     if len(recent_attempts) >= 5:
+         recent_scores = [float(attempt.percentage or 0) for attempt in recent_attempts]
+         if all(score >= 70 for score in recent_scores):
+diff --git a/exams/views.py b/exams/views.py
+index f3ed51f..a7a48cd 100644
+--- a/exams/views.py
++++ b/exams/views.py
+@@ -397,15 +397,24 @@ class ExamAttemptListView(generics.ListCreateAPIView):
+ 
+ def filter_all_exam_attempts(request):
+     """Shared filtering logic for listing/exporting exam attempts across exams."""
+-    user = request.user
++    from .result_helpers import is_student_user, resolve_matching_student_ids, user_role
++    from accounts.access import is_platform_user, scope_to_institutes
+ 
+-    # Students are not allowed to view/export all attempts
+-    if getattr(user, 'role', None) == 'student':
+-        return ExamAttempt.objects.none()
++    user = request.user
++    queryset = ExamAttempt.objects.select_related('exam', 'result')
+ 
+-    queryset = ExamAttempt.objects.select_related('exam', 'student', 'result').filter(
+-        exam__institute=user.institute
+-    )
++    if is_student_user(user):
++        queryset = queryset.filter(student_id=user.id)
++    elif is_platform_user(user):
++        pass
++    else:
++        if hasattr(user, 'can_manage_exams') and not user.can_manage_exams():
++            return ExamAttempt.objects.none()
++        queryset = scope_to_institutes(queryset, user, 'exam__institute_id')
++        if user_role(user) == 'center_admin' and getattr(user, 'center_id', None) is not None:
++            queryset = queryset.filter(
++                Q(exam__center_id=user.center_id) | Q(exam__center__admins__id=user.id)
++            ).distinct()
+ 
+     exam_id = request.query_params.get('exam_id')
+     if exam_id:
+@@ -414,33 +423,14 @@ def filter_all_exam_attempts(request):
+         except (TypeError, ValueError):
+             queryset = queryset.none()
+ 
+-    status = request.query_params.get('status')
+-    if status:
+-        queryset = queryset.filter(status=status)
++    status_param = request.query_params.get('status')
++    if status_param:
++        queryset = queryset.filter(status=status_param)
+ 
+     student_name = request.query_params.get('student_name')
+     if student_name:
+-        student_name = student_name.strip()
+-        tokens = [token.strip() for token in student_name.split() if token.strip()]
+-        queryset = queryset.annotate(
+-            student_full_name=Concat('student__first_name', Value(' '), 'student__last_name')
+-        )
+-
+-        if tokens:
+-            for token in tokens:
+-                queryset = queryset.filter(
+-                    Q(student__first_name__icontains=token) |
+-                    Q(student__last_name__icontains=token) |
+-                    Q(student__email__icontains=token) |
+-                    Q(student_full_name__icontains=token)
+-                )
+-        else:
+-            queryset = queryset.filter(
+-                Q(student__first_name__icontains=student_name) |
+-                Q(student__last_name__icontains=student_name) |
+-                Q(student__email__icontains=student_name) |
+-                Q(student_full_name__icontains=student_name)
+-            )
++        matching_ids = resolve_matching_student_ids(student_name)
++        queryset = queryset.filter(student_id__in=matching_ids)
+ 
+     start_date = request.query_params.get('start_date')
+     if start_date:
+@@ -504,11 +494,23 @@ class AllExamAttemptsListView(generics.ListAPIView):
+     """List all exam attempts across all exams (for admins) with filtering support"""
+     serializer_class = ExamAttemptSerializer
+     permission_classes = [permissions.IsAuthenticated]
+-    # pagination_class = None  # Disable pagination for this view
+ 
+     def get_queryset(self):
+         return filter_all_exam_attempts(self.request)
+ 
++    def list(self, request, *args, **kwargs):
++        from .result_helpers import fetch_users_by_ids
++        queryset = self.filter_queryset(self.get_queryset())
++        page = self.paginate_queryset(queryset)
++        items = list(page) if page is not None else list(queryset)
++        users_by_id = fetch_users_by_ids([a.student_id for a in items])
++        context = self.get_serializer_context()
++        context['users_by_id'] = users_by_id
++        serializer = self.get_serializer(items, many=True, context=context)
++        if page is not None:
++            return self.get_paginated_response(serializer.data)
++        return Response(serializer.data)
++
+ 
+ def auto_submit_attempt_if_expired(attempt):
+     """ Helper to auto-submit an attempt if its time has run out """
+@@ -531,7 +533,10 @@ def auto_submit_attempt_if_expired(attempt):
+     is_expired = now > absolute_deadline or now > individual_deadline
+     
+     if is_expired:
+-        with transaction.atomic():
++        with transaction.atomic(using=attempt._state.db):
++            attempt = ExamAttempt.objects.using(attempt._state.db).select_for_update().get(pk=attempt.pk)
++            if attempt.status != 'in_progress':
++                return False
+             # Calculate final time spent
+             if attempt.started_at:
+                 time_spent = (now - attempt.started_at).total_seconds()
+@@ -556,14 +561,17 @@ def auto_submit_attempt_if_expired(attempt):
+             
+             evaluation_service = EvaluationService(attempt)
+             evaluation_result = evaluation_service.evaluate_attempt(final_answers)
+-            
+-            result.total_correct_answers = evaluation_result['auto_evaluated']
+-            result.total_wrong_answers = result.total_questions_attempted - evaluation_result['auto_evaluated']
+-            result.total_unattempted = exam.total_questions - result.total_questions_attempted
++
++            from .result_helpers import compute_attempt_evaluation_stats
++            eval_stats = compute_attempt_evaluation_stats(attempt, total_questions=exam.total_questions)
++            result.total_questions_attempted = eval_stats['attempted_questions']
++            result.total_correct_answers = eval_stats['correct_answers']
++            result.total_wrong_answers = eval_stats['wrong_answers']
++            result.total_unattempted = eval_stats['unattempted_questions']
+             result.save()
+             
+             attempt.score = evaluation_result['final_score']
+-            attempt.percentage = (evaluation_result['final_score'] / exam.total_marks) * 100 if exam.total_marks > 0 else 0
++            attempt.percentage = evaluation_service.percentage_for_score(evaluation_result['final_score'])
+             attempt.save()
+             return True
+     return False
+@@ -575,10 +583,22 @@ class ExamAttemptDetailView(generics.RetrieveUpdateAPIView):
+     permission_classes = [permissions.IsAuthenticated]
+ 
+     def get_queryset(self):
++        from .result_helpers import is_student_user, user_role
++        from accounts.access import is_platform_user, scope_to_institutes
++
+         user = self.request.user
+-        if user.role in ['student', 'STUDENT']:
+-            return ExamAttempt.objects.filter(student=user)
+-        return ExamAttempt.objects.filter(exam__institute=user.institute)
++        if is_student_user(user):
++            return ExamAttempt.objects.filter(student_id=user.id)
++        if is_platform_user(user):
++            return ExamAttempt.objects.all()
++        if hasattr(user, 'can_manage_exams') and not user.can_manage_exams():
++            return ExamAttempt.objects.none()
++        qs = scope_to_institutes(ExamAttempt.objects.all(), user, 'exam__institute_id')
++        if user_role(user) == 'center_admin' and getattr(user, 'center_id', None) is not None:
++            qs = qs.filter(
++                Q(exam__center_id=user.center_id) | Q(exam__center__admins__id=user.id)
++            ).distinct()
++        return qs
+ 
+     def retrieve(self, request, *args, **kwargs):
+         instance = self.get_object()
+@@ -733,7 +753,10 @@ def submit_exam(request):
+     if attempt.status != 'in_progress':
+         return Response({'error': 'Exam is not in progress'}, status=status.HTTP_400_BAD_REQUEST)
+     
+-    with transaction.atomic():
++    with transaction.atomic(using=attempt._state.db):
++        attempt = ExamAttempt.objects.using(attempt._state.db).select_for_update().get(pk=attempt.pk)
++        if attempt.status != 'in_progress':
++            return Response({'error': 'Exam is not in progress'}, status=status.HTTP_400_BAD_REQUEST)
+         # Calculate time spent
+         if attempt.started_at:
+             time_spent = (timezone.now() - attempt.started_at).total_seconds()
+@@ -790,19 +813,22 @@ def submit_exam(request):
+         evaluation_result = evaluation_service.evaluate_attempt(final_answers)
+         
+         # Update result with evaluation data
+-        result.total_correct_answers = evaluation_result['auto_evaluated']  # This will be updated as evaluations complete
+-        result.total_wrong_answers = result.total_questions_attempted - evaluation_result['auto_evaluated']
+-        result.total_unattempted = attempt.exam.total_questions - result.total_questions_attempted
++        from .result_helpers import compute_attempt_evaluation_stats
++        eval_stats = compute_attempt_evaluation_stats(attempt, total_questions=attempt.exam.total_questions)
++        result.total_questions_attempted = eval_stats['attempted_questions']
++        result.total_correct_answers = eval_stats['correct_answers']
++        result.total_wrong_answers = eval_stats['wrong_answers']
++        result.total_unattempted = eval_stats['unattempted_questions']
+         result.save()
+         
+         # Update attempt with initial score (auto-evaluated questions only)
+         attempt.score = evaluation_result['final_score']
+-        attempt.percentage = (evaluation_result['final_score'] / attempt.exam.total_marks) * 100 if attempt.exam.total_marks > 0 else 0
++        attempt.percentage = evaluation_service.percentage_for_score(evaluation_result['final_score'])
+         attempt.save()
+     
+     # Prepare response data
+     response_data = {
+-        'attempt': ExamAttemptSerializer(attempt).data,
++        'attempt': ExamAttemptSerializer(attempt, context={'request': request}).data,
+         'message': 'Exam submitted successfully.' if attempt.status != 'disqualified' else 'Exam auto-submitted due to proctoring disqualification.'
+     }
+     
+@@ -1455,41 +1481,38 @@ def validate_exam_access(request):
+ @permission_classes([permissions.IsAuthenticated])
+ def get_exam_result(request, attempt_id):
+     """Get exam results with progressive display"""
++    from .result_helpers import can_access_attempt_result, is_result_hidden_for_user, is_student_user
++
+     try:
+-        # Allow students to view their own results, admins to view any results
+-        if request.user.role in ['student', 'STUDENT']:
+-            attempt = ExamAttempt.objects.get(id=attempt_id, student=request.user)
+-        else:
+-            attempt = ExamAttempt.objects.get(id=attempt_id)
++        attempt = ExamAttempt.objects.select_related('exam', 'exam__pattern').get(id=attempt_id)
+     except ExamAttempt.DoesNotExist:
+         return Response({'error': 'Exam attempt not found'}, status=status.HTTP_404_NOT_FOUND)
+-    
++
++    if not can_access_attempt_result(request.user, attempt):
++        return Response({'error': 'Access denied'}, status=status.HTTP_403_FORBIDDEN)
++
+     # Restriction: Students only see finished exams. Admins can see LIVE status.
+-    is_admin = request.user.role not in ['student', 'STUDENT']
++    is_admin = not is_student_user(request.user)
+     if not is_admin and attempt.status not in ['submitted', 'auto_submitted', 'disqualified']:
+         return Response({'error': 'Exam not completed yet'}, status=status.HTTP_400_BAD_REQUEST)
+-    
++
+     # Determine what results to show based on question types
+     exam = attempt.exam
+-    
+-    # NEW: Check if results should be hidden until exam ends
+-    if request.user.role in ['student', 'STUDENT']:
+-        # If the exam has a specific setting to hide results until the end
+-        if exam.show_result_after_exam_end:
+-            now = timezone.now()
+-            # Add grace period to end_date check if needed, but end_date is the standard
+-            if now < exam.end_date:
+-                remaining_time = exam.end_date - now
+-                hours, remainder = divmod(remaining_time.total_seconds(), 3600)
+-                minutes, _ = divmod(remainder, 60)
+-                
+-                time_str = f"{int(hours)}h {int(minutes)}m" if hours > 0 else f"{int(minutes)}m"
+-                
+-                return Response({
+-                    'status': 'hidden',
+-                    'message': f"Results will be available after the exam period ends (in approximately {time_str}).",
+-                    'available_at': exam.end_date
+-                }, status=status.HTTP_200_OK)
++
++    # Check if results should be hidden until exam ends
++    if is_result_hidden_for_user(request.user, exam):
++        now = timezone.now()
++        remaining_time = exam.end_date - now
++        hours, remainder = divmod(remaining_time.total_seconds(), 3600)
++        minutes, _ = divmod(remainder, 60)
++
++        time_str = f"{int(hours)}h {int(minutes)}m" if hours > 0 else f"{int(minutes)}m"
++
++        return Response({
++            'status': 'hidden',
++            'message': f"Results will be available after the exam period ends (in approximately {time_str}).",
++            'available_at': exam.end_date
++        }, status=status.HTTP_200_OK)
+ 
+     try:
+         pattern = exam.pattern
+@@ -1631,27 +1654,27 @@ def get_exam_result(request, attempt_id):
+ @permission_classes([permissions.IsAuthenticated])
+ def get_answer_sheet_pdf(request, attempt_id):
+     """Return (and optionally regenerate) the answer sheet PDF link for an attempt."""
++    from .result_helpers import can_access_attempt_result, is_result_hidden_for_user, is_student_user
++
+     try:
+-        if request.user.role.lower() == 'student':
+-            attempt = ExamAttempt.objects.get(id=attempt_id, student=request.user)
+-            # Check if results are hidden
+-            if attempt.exam.show_result_after_exam_end and timezone.now() < attempt.exam.end_date:
+-                return Response({
+-                    'error': 'Results are not yet available for this exam.',
+-                    'status': 'hidden',
+-                    'available_at': attempt.exam.end_date
+-                }, status=status.HTTP_403_FORBIDDEN)
+-        else:
+-            attempt = ExamAttempt.objects.get(id=attempt_id)
+-            if not request.user.role.lower().endswith('admin') and attempt.exam.institute != request.user.institute:
+-                 return Response({'error': 'Access denied'}, status=status.HTTP_403_FORBIDDEN)
++        attempt = ExamAttempt.objects.select_related('exam').get(id=attempt_id)
+     except ExamAttempt.DoesNotExist:
+         return Response({'error': 'Exam attempt not found'}, status=status.HTTP_404_NOT_FOUND)
+ 
++    if not can_access_attempt_result(request.user, attempt):
++        return Response({'error': 'Access denied'}, status=status.HTTP_403_FORBIDDEN)
++
++    if is_result_hidden_for_user(request.user, attempt.exam):
++        return Response({
++            'error': 'Results are not yet available for this exam.',
++            'status': 'hidden',
++            'available_at': attempt.exam.end_date
++        }, status=status.HTTP_403_FORBIDDEN)
++
+     regenerate_flag = str(request.query_params.get('regenerate', '')).lower() in ['1', 'true', 'yes']
+     context = ensure_answer_sheet_pdf(
+         attempt,
+-        force_regenerate=regenerate_flag and request.user.role not in ['student', 'STUDENT']
++        force_regenerate=regenerate_flag and not is_student_user(request.user)
+     )
+     if not context or not attempt.answer_sheet_pdf:
+         return Response(
+@@ -1723,6 +1746,8 @@ def student_dashboard_data(request):
+     if request.user.role.lower() != 'student':
+         return Response({'error': 'Access denied'}, status=status.HTTP_403_FORBIDDEN)
+     
++    from .result_helpers import is_result_hidden_for_user, published_graded_attempts
++
+     user = request.user
+     now = timezone.now()
+     
+@@ -1732,9 +1757,9 @@ def student_dashboard_data(request):
+             'error': 'No institute assigned',
+             'stats': {
+                 'total_exams_attempted': 0,
+-                'average_score': 0,
++                'average_score': None,
+                 'total_violations': 0,
+-                'current_rank': 1
++                'current_rank': None
+             },
+             'student_info': {
+                 'name': user.get_full_name(),
+@@ -1818,16 +1843,11 @@ def student_dashboard_data(request):
+     # Calculate stats
+     total_attempts = ExamAttempt.objects.filter(student=user).count()
+     
+-    # Average score from completed attempts
+-    average_score = 0
+-    if completed_attempts.exists():
+-        # Get all completed attempts for better average
+-        all_completed = ExamAttempt.objects.filter(
+-            student=user, 
+-            status__in=['submitted', 'auto_submitted']
+-        ).aggregate(avg=Avg('percentage'))['avg'] or 0
+-        average_score = all_completed
+-    
++    graded_attempts = published_graded_attempts(ExamAttempt.objects.filter(
++        student_id=user.id, status__in=('submitted', 'auto_submitted'),
++    ))
++    average_score = graded_attempts.aggregate(avg=Avg('percentage'))['avg']
++
+     total_violations = ExamAttempt.objects.filter(student=user).aggregate(
+         total=Sum('violations_count')
+     )['total'] or 0
+@@ -1885,7 +1905,7 @@ def student_dashboard_data(request):
+     # Format completed exams
+     completed_exams_data = []
+     for attempt in completed_attempts:
+-        hide_results = attempt.exam.show_result_after_exam_end and now < attempt.exam.end_date
++        hide_results = is_result_hidden_for_user(user, attempt.exam)
+         completed_exams_data.append({
+             'id': attempt.exam.id,  # Use exam ID for frontend compatibility
+             'attempt_id': attempt.id,
+@@ -1927,7 +1947,7 @@ def student_dashboard_data(request):
+     # Format disqualified exams
+     disqualified_exams_data = []
+     for attempt in disqualified_attempts:
+-        hide_results = attempt.exam.show_result_after_exam_end and now < attempt.exam.end_date
++        hide_results = is_result_hidden_for_user(user, attempt.exam)
+         disqualified_exams_data.append({
+             'id': attempt.exam.id,  # Use exam ID for frontend compatibility
+             'attempt_id': attempt.id,
+@@ -1948,23 +1968,12 @@ def student_dashboard_data(request):
+             'results_available_at': attempt.exam.end_date if hide_results else None
+         })
+     
+-    # Recalculate average score for stats to exclude hidden results
+-    visible_completed = ExamAttempt.objects.filter(
+-        student=user,
+-        status__in=['submitted', 'auto_submitted']
+-    ).exclude(
+-        exam__show_result_after_exam_end=True,
+-        exam__end_date__gt=now
+-    )
+-    
+-    average_score = visible_completed.aggregate(avg=Avg('percentage'))['avg'] or 0
+-    
+     return Response({
+         'stats': {
+             'total_exams_attempted': total_attempts,
+-            'average_score': round(average_score, 2),
++            'average_score': round(average_score, 2) if average_score is not None else None,
+             'total_violations': total_violations,
+-            'current_rank': 1  # TODO: Implement ranking system
++            'current_rank': None
+         },
+         'student_info': {
+             'name': user.get_full_name(),
+@@ -2874,91 +2883,90 @@ def exam_results_dashboard(request, exam_id):
+     except Exam.DoesNotExist:
+         return Response({'error': 'Exam not found'}, status=status.HTTP_404_NOT_FOUND)
+     
++    from .result_helpers import can_access_exam_results, fetch_users_by_ids, resolve_matching_student_ids
+     user = request.user
+-    
+-    # Check basic permissions first
+-    if not user.can_manage_exams():
++
++    if not can_access_exam_results(user, exam):
+         return Response({'error': 'Access denied'}, status=status.HTTP_403_FORBIDDEN)
+-    
+-    # Only platform users can access exams from any institute
+-    if not is_platform_user(user):
+-        if exam.institute_id != user.institute_id:
+-            return Response({'error': 'Access denied'}, status=status.HTTP_403_FORBIDDEN)
+-    
++
+     # Get query parameters
+     search = request.GET.get('search', '')
+     sort_by = request.GET.get('sort_by', 'submitted_at')
+     sort_order = request.GET.get('sort_order', 'desc')
+     status_filter = request.GET.get('status', 'all')
+-    
++
+     # Get attempts
+     attempts = ExamAttempt.objects.filter(exam=exam)
+-    
++
+     # Apply status filter
+     if status_filter != 'all':
+         attempts = attempts.filter(status=status_filter)
+-    
+-    # Apply search
++
++    # Apply search via shared default DB (no cross-DB join)
+     if search:
+-        attempts = attempts.filter(
+-            Q(student__first_name__icontains=search) |
+-            Q(student__last_name__icontains=search) |
+-            Q(student__email__icontains=search)
+-        )
+-    
+-    # Apply sorting
+-    if sort_by == 'score':
+-        attempts = attempts.order_by(f'{"-" if sort_order == "desc" else ""}score')
+-    elif sort_by == 'percentage':
+-        attempts = attempts.order_by(f'{"-" if sort_order == "desc" else ""}percentage')
+-    elif sort_by == 'time_spent':
+-        attempts = attempts.order_by(f'{"-" if sort_order == "desc" else ""}time_spent')
+-    elif sort_by == 'submitted_at':
+-        attempts = attempts.order_by(f'{"-" if sort_order == "desc" else ""}submitted_at')
++        matching_ids = resolve_matching_student_ids(search)
++        attempts = attempts.filter(student_id__in=matching_ids)
++
++    # Apply sorting with stable tie-breaker
++    prefix = '-' if sort_order == 'desc' else ''
++    if sort_by in ('score', 'percentage', 'time_spent', 'submitted_at'):
++        attempts = attempts.order_by(f'{prefix}{sort_by}', 'id')
+     else:
+-        attempts = attempts.order_by('-submitted_at')
+-    
+-    # Pagination
++        attempts = attempts.order_by('-submitted_at', 'id')
++
++    # Pagination with validated bounded page_size
+     from rest_framework.pagination import PageNumberPagination
++    try:
++        raw_page_size = int(request.GET.get('page_size', 20))
++    except (TypeError, ValueError):
++        return Response({'error': 'Invalid page_size parameter'}, status=status.HTTP_400_BAD_REQUEST)
++    page_size = max(1, min(raw_page_size, 100))
++
+     paginator = PageNumberPagination()
+-    paginator.page_size = int(request.GET.get('page_size', 20))
+-    
++    paginator.page_size = page_size
++
+     page = paginator.paginate_queryset(attempts, request)
+-    
++
+     # Format results
+     results = []
+-    # If the queryset is sliced, 'enumerate' start index should be correct
+     start_index = (paginator.page.number - 1) * paginator.page_size if paginator.page else 0
+ 
+-    target_list = page if page is not None else attempts
+-    
++    target_list = list(page if page is not None else attempts)
++    users_by_id = fetch_users_by_ids([a.student_id for a in target_list])
++
+     for i, attempt in enumerate(target_list, start_index + 1):
++        student = users_by_id.get(attempt.student_id)
+         results.append({
+             's_no': i,
+             'task_no': attempt.attempt_number,
+-            'student_id': attempt.student.id,
+-            'student_name': attempt.student.get_full_name(),
+-            'student_email': attempt.student.email,
+-            'phone': attempt.student.phone or '',
+-            'score': float(attempt.score) if attempt.score else 0,
+-            'percentage': float(attempt.percentage) if attempt.percentage else 0,
++            'student_id': attempt.student_id,
++            'student_name': student.get_full_name() if student else '',
++            'student_email': student.email if student else '',
++            'phone': (student.phone or '') if student else '',
++            'score': float(attempt.score) if attempt.score is not None else None,
++            'percentage': float(attempt.percentage) if attempt.percentage is not None else None,
++            'is_pending': attempt.score is None,
+             'time_spent': attempt.time_spent,
+             'submitted_at': attempt.submitted_at,
+             'status': attempt.status,
+             'violations_count': attempt.violations_count,
+-            'rank': i  # Simple ranking based on sort order
++            'rank': attempt.rank,
+         })
+-    
+-    # Calculate subject-wise totals (if applicable)
++
++    # Calculate subject-wise totals (accumulate repeated subjects)
+     subject_totals = {}
+     if hasattr(exam, 'pattern') and exam.pattern:
+         for section in exam.pattern.sections.all():
+             questions_count = section.end_question - section.start_question + 1
+             total_marks = section.marks_per_question * questions_count
+-            subject_totals[section.subject] = {
+-                'total_marks': total_marks,
+-                'questions': questions_count
+-            }
++            if section.subject in subject_totals:
++                subject_totals[section.subject]['total_marks'] += total_marks
++                subject_totals[section.subject]['questions'] += questions_count
++            else:
++                subject_totals[section.subject] = {
++                    'total_marks': total_marks,
++                    'questions': questions_count
++                }
+     
+     response_data = {
+         'exam': {
+@@ -2993,13 +3001,14 @@ def exam_student_result_detail(request, exam_id, student_id):
+     except Exam.DoesNotExist:
+         return Response({'error': 'Exam not found'}, status=status.HTTP_404_NOT_FOUND)
+     
++    from .result_helpers import can_access_exam_results
+     user = request.user
+-    if not user.can_manage_exams() or exam.institute != user.institute:
++    if not can_access_exam_results(user, exam):
+         return Response({'error': 'Access denied'}, status=status.HTTP_403_FORBIDDEN)
+     
+     try:
+-        # Get the student
+-        student = User.objects.get(id=student_id)
++        # Get the student from shared default DB
++        student = User.objects.using('default').get(id=student_id)
+         
+         # Get the attempt for this student and exam
+         attempt = ExamAttempt.objects.filter(exam=exam, student=student).order_by('-created_at').first()
+@@ -3890,13 +3899,17 @@ def get_latest_exam_attempt(request, exam_id):
+                 status=status.HTTP_404_NOT_FOUND
+             )
+         
++        from .result_helpers import is_result_hidden_for_user
++        hidden = is_result_hidden_for_user(user, exam)
+         return Response({
+             'attempt_id': str(latest_attempt.id),
+             'exam_id': exam_id,
+             'submitted_at': latest_attempt.submitted_at,
+-            'score': latest_attempt.score,
+-            'percentage': latest_attempt.percentage,
+-            'status': latest_attempt.status
++            'score': None if hidden else latest_attempt.score,
++            'percentage': None if hidden else latest_attempt.percentage,
++            'status': latest_attempt.status,
++            'results_hidden': hidden,
++            'available_at': exam.end_date if hidden else None,
+         })
+         
+     except Exam.DoesNotExist:
+@@ -4183,11 +4196,26 @@ def export_exam_results_pdf(request, exam_id):
+         return Response({'error': f'Export failed: {str(e)}'}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
+ 
+ 
++from rest_framework.decorators import renderer_classes
++from rest_framework.renderers import BaseRenderer, JSONRenderer
++
++
++class CSVPassThroughRenderer(BaseRenderer):
++    media_type = 'text/csv'
++    format = 'csv'
++
++    def render(self, data, accepted_media_type=None, renderer_context=None):
++        return data
++
++
+ @api_view(['GET'])
+ @permission_classes([permissions.IsAuthenticated])
++@renderer_classes([CSVPassThroughRenderer, JSONRenderer])
+ def export_all_attempts(request):
+     """Export filtered exam attempts across all exams (CSV only for now)."""
+-    if getattr(request.user, 'role', None) == 'student':
++    from .result_helpers import fetch_users_by_ids, is_student_user, sanitize_csv_cell
++
++    if is_student_user(request.user) or (hasattr(request.user, 'can_manage_exams') and not request.user.can_manage_exams()):
+         return Response({'error': 'Access denied'}, status=status.HTTP_403_FORBIDDEN)
+ 
+     export_format = request.query_params.get('format', 'csv').lower()
+@@ -4207,7 +4235,14 @@ def export_all_attempts(request):
+         'Violations', 'Attempt Number'
+     ])
+ 
+-    for attempt in queryset:
++    attempts = list(queryset)
++    users_by_id = fetch_users_by_ids([a.student_id for a in attempts])
++
++    for attempt in attempts:
++        student = users_by_id.get(attempt.student_id)
++        student_name = f"{student.first_name} {student.last_name}".strip() if student else ''
++        student_email = student.email if student else ''
++
+         if attempt.percentage is not None:
+             percentage = float(attempt.percentage)
+         elif attempt.score is not None and attempt.exam.total_marks:
+@@ -4216,13 +4251,13 @@ def export_all_attempts(request):
+             percentage = 0.0
+ 
+         writer.writerow([
+-            attempt.exam.id,
+-            attempt.exam.title,
+-            attempt.student.id,
+-            f"{attempt.student.first_name} {attempt.student.last_name}".strip(),
+-            attempt.student.email,
+-            attempt.status,
+-            attempt.score or 0,
++            attempt.exam_id,
++            sanitize_csv_cell(attempt.exam.title),
++            attempt.student_id,
++            sanitize_csv_cell(student_name),
++            sanitize_csv_cell(student_email),
++            sanitize_csv_cell(attempt.status),
++            attempt.score if attempt.score is not None else '',
+             f"{percentage:.2f}",
+             attempt.time_spent or 0,
+             attempt.started_at.isoformat() if attempt.started_at else '',
+diff --git a/docs/exam-results-api-contract.md b/docs/exam-results-api-contract.md
+new file mode 100644
+index 0000000..fe6420d
+--- /dev/null
++++ b/docs/exam-results-api-contract.md
+@@ -0,0 +1,38 @@
++# Exam Results API Contract (`hotfix/exam-results-api`)
++
++## 1. `GET /api/exams/attempts/`
++- **Students (`student` / `STUDENT`)**: Returns only their own `ExamAttempt` records. When `exam.show_result_after_exam_end` is `True` and `now < exam.end_date`, `score`, `percentage`, and `rank` are `null`.
++- **Admins / Teachers**: Scoped to authorized institutes (`UserInstituteMembership` + `user.institute_id`) and centers (`center_admin` scoped to `user.center_id` / `center.admins`). `platform_owner` sees all. `staff` without `can_manage_exams()` receives `[]`.
++- **Filters**: `exam_id`, `status`, `student_name` (resolved via shared `default` DB, no cross-DB join), `start_date`, `end_date`.
++
++## 2. `PATCH /api/exams/attempts/{id}/`
++- Server-calculated & integrity fields (`score`, `percentage`, `rank`, `status`, `violations_count`, `proctoring_enabled`, `max_violations_allowed`, `fullscreen_required`, `attempt_number`, `started_at`, `submitted_at`, `time_spent`, `ip_address`) are `read_only` and cannot be modified by clients.
++
++## 3. `GET /api/exams/attempts/{attempt_id}/results/` & `GET /api/exams/attempts/{attempt_id}/answer-sheet/`
++- Students: own attempts only; returns hidden response (`status: "hidden"`) before `exam.end_date` when `show_result_after_exam_end=True`.
++- Non-students: must pass `can_access_exam_results(user, attempt.exam)`; unauthorized requests return `403`.
++
++## 4. `GET /api/exams/exams/{exam_id}/attempts/latest/`
++- When `is_result_hidden_for_user(user, exam)` is `True`, returns `score: null`, `percentage: null`, `results_hidden: true`, `available_at: exam.end_date`.
++
++## 5. `GET /api/exams/exams/{exam_id}/results-dashboard/`
++- `page_size`: validated integer clamped to `[1, 100]` (invalid returns `400`).
++- `s_no`: row serial number on current page; `rank`: `attempt.rank` (independent of sort/filter).
++- `score` / `percentage`: `null` when pending (`is_pending: true`), preserving `0` for genuine zero scores.
++- `subject_totals`: accumulates `total_marks` and `questions` across repeated subjects.
++
++## 6. `GET /api/exams/attempts/export/?format=csv`
++- Uses endpoint-scoped `CSVPassThroughRenderer` so `?format=csv` succeeds with `200 text/csv`.
++- Applies the same authorization/filters as `GET /api/exams/attempts/` and sanitizes formula-prefixed cells (`=`, `+`, `-`, `@`, `\t`, `\r`).
++
++## 7. Student Analytics
++
++Both /api/student-analytics/ and /api/exams/student-analytics/ expose the same handlers. Existing detail URLs retain their shape. The ID in exam/{attempt_id}/ identifies a student's attempt.
++
++Before, overview rows exposed only an exam identifier, for example `{"exam_id": 22, "score": 0}`. Published trend and activity rows now include `{"exam_id": 22, "attempt_id": 87, "score": 0}`. The frontend should use attempt_id for detail navigation and retain exam_id for exam navigation. Unpublished activity has a null score. Hidden detail returns metadata such as `{"status": "hidden", "exam_id": 22, "attempt_id": 87, "available_at": "2026-12-01T10:00:00Z"}` and omits question analysis. Handle pending detail and null rank or aggregate values explicitly.
++
++Pass rate uses graded, published attempts and the existing 40 percent threshold. Exam and attempt counts are separate. Exam-level aggregates are in exam_performance. subject_performance remains an empty compatibility field until subject-level aggregates can be produced.
++
++## 8. Historical results audit
++
++Use a read-only export or isolated restored copy, with tenant-local attempt, exam, question and evaluation IDs and shared account IDs. Flag scores over the configured maximum, percentages above 100, score-to-percentage mismatches, evaluations outside the exam paper, repeated slots, and inconsistent allocated maxima. Include grading source and publication status so reviewers can verify the applicable historical rules. Review and authorize reconciliation separately before writing any corrections.
+diff --git a/docs/superpowers/plans/2026-11-30-student-results-consistency.md b/docs/superpowers/plans/2026-11-30-student-results-consistency.md
+new file mode 100644
+index 0000000..ff7d775
+--- /dev/null
++++ b/docs/superpowers/plans/2026-11-30-student-results-consistency.md
+@@ -0,0 +1,27 @@
++# Student Results and Analytics Consistency Implementation Plan
++
++**Goal** — Keep student Results, Dashboard, and Analytics consistent with the published grade and attempt ownership.
++
++**Architecture** — Reuse the Results publication and authorization helpers. Validate score inputs against the authorized exam paper and update each attempt within its tenant transaction.
++
++**Tech stack** — Django, Django REST Framework, SQLite regression databases, PostgreSQL where an isolated database is available.
++
++**Design** — The approved design in the review conversation and the existing exam Results API contract.
++
++## Constraints
++
++Use synthetic fixtures and mock external services. Preserve existing hotfix changes and approved grading policies. Keep historical data and the password workspace untouched. Run checks without committing, deploying, or changing database permissions.
++
++## Public API regression slices
++
++- [ ] Restore the test runtime and run the existing Results and extraction baseline.
++- [ ] Add a failing Analytics publication test against both mounted URL prefixes for overview, detail, trends, weak areas and achievements. Apply shared publication eligibility and rerun.
++- [ ] Verify attempt links with different exam and attempt IDs, repeated attempts, and separate students and tenants. Keep the URL shape and return both IDs.
++- [ ] Verify zero, pending scores, negative-only extrema, graded pass-rate denominator and nullable rank. Update Analytics and Dashboard, then verify paginated Results history.
++- [ ] Reproduce 104 percent through submission using extra or stale evaluation rows. Validate paper membership, slot mapping and allocated marks before persistence. Verify extra and duplicate slots, shared patterns, choice rules, zero answers, partial marks and negative marks. If existing rules cannot resolve a paper, return a controlled integrity error.
++- [ ] Verify automatic, manual, AI and applicable OMR score writers agree on eligible marks. Check authorized grading, duplicate submission handling and tenant-local rollback.
++- [ ] Update the API contract with payload examples, frontend attempt links and a read-only historical audit. Run the full isolated regression suites, Django checks, migration drift check and Git whitespace check. Report release readiness and PostgreSQL status.
++
++## Review focus
++
++Check score leakage through derived achievement counts and efficiency metrics, ambiguous attempt identifiers across tenants, OMR grade synchronization, stale marks after a failed transaction, and papers with unresolved internal-choice allocations.
+diff --git a/exams/result_helpers.py b/exams/result_helpers.py
+new file mode 100644
+index 0000000..5b83d1a
+--- /dev/null
++++ b/exams/result_helpers.py
+@@ -0,0 +1,144 @@
++from typing import Dict, Iterable, List, Optional, Set
++from django.db.models import Q
++from django.utils import timezone
++
++from accounts.access import can_access_institute, institute_ids_for, is_platform_user
++from accounts.models import User
++
++
++def user_role(user) -> str:
++    return (getattr(user, 'role', '') or '').lower()
++
++
++def is_student_user(user) -> bool:
++    return user_role(user) == 'student'
++
++
++def can_access_exam_results(user, exam) -> bool:
++    """Check whether a non-student user may view results for `exam`."""
++    if not user or not getattr(user, 'is_authenticated', False):
++        return False
++    if is_platform_user(user):
++        return True
++    role = user_role(user)
++    if role == 'student':
++        return False
++    if not can_access_institute(user, exam.institute_id):
++        return False
++    if hasattr(user, 'can_manage_exams') and not user.can_manage_exams():
++        return False
++    if role == 'center_admin':
++        user_center_id = getattr(user, 'center_id', None)
++        exam_center_id = getattr(exam, 'center_id', None)
++        if exam_center_id is not None and user_center_id is not None and exam_center_id != user_center_id:
++            if hasattr(exam, 'center') and exam.center is not None:
++                return exam.center.admins.filter(id=user.id).exists()
++            return False
++    return True
++
++
++def can_access_attempt_result(user, attempt) -> bool:
++    """Check whether `user` may view `attempt` results."""
++    if not user or not getattr(user, 'is_authenticated', False):
++        return False
++    if is_student_user(user):
++        return attempt.student_id == user.id
++    return can_access_exam_results(user, attempt.exam)
++
++
++def is_result_hidden_for_user(user, exam) -> bool:
++    """Return True if `user` is a student and `exam` hides results until end_date."""
++    if not is_student_user(user):
++        return False
++    if not getattr(exam, 'show_result_after_exam_end', False):
++        return False
++    end_date = getattr(exam, 'end_date', None)
++    return bool(end_date and timezone.now() < end_date)
++
++
++def published_graded_attempts(attempts):
++    """Restrict student score aggregates to published, fully graded results."""
++    return attempts.exclude(
++        exam__show_result_after_exam_end=True, exam__end_date__gt=timezone.now()
++    ).filter(score__isnull=False, percentage__isnull=False).exclude(
++        question_evaluations__evaluation_status__in=('pending', 'pending_manual', 'pending_ai', 'ai_evaluated')
++    )
++
++
++def resolve_matching_student_ids(search_query: str) -> List[int]:
++    """Resolve matching User IDs from the shared `default` database."""
++    query = (search_query or '').strip()
++    if not query:
++        return []
++    tokens = [token.strip() for token in query.split() if token.strip()]
++    qs = User.objects.using('default').all()
++    if tokens:
++        for token in tokens:
++            qs = qs.filter(
++                Q(first_name__icontains=token)
++                | Q(last_name__icontains=token)
++                | Q(email__icontains=token)
++            )
++    else:
++        qs = qs.filter(
++            Q(first_name__icontains=query)
++            | Q(last_name__icontains=query)
++            | Q(email__icontains=query)
++        )
++    return list(qs.values_list('id', flat=True))
++
++
++def fetch_users_by_ids(user_ids: Iterable[int]) -> Dict[int, User]:
++    """Batch-fetch Users from the shared `default` database by ID."""
++    clean_ids: Set[int] = {uid for uid in user_ids if uid is not None}
++    if not clean_ids:
++        return {}
++    return {
++        u.id: u
++        for u in User.objects.using('default').filter(id__in=clean_ids)
++    }
++
++
++def sanitize_csv_cell(value) -> str:
++    """Protect against CSV formula injection while preserving normal values."""
++    if value is None:
++        return ''
++    text = str(value)
++    if text and text[0] in ('=', '+', '-', '@', '\t', '\r'):
++        return f"'{text}"
++    return text
++
++
++def compute_attempt_evaluation_stats(attempt, total_questions: Optional[int] = None) -> Dict[str, int]:
++    """Compute accurate evaluation counts from QuestionEvaluation records."""
++    from .models import QuestionEvaluation
++
++    evaluations = list(QuestionEvaluation.objects.filter(attempt=attempt))
++    correct_count = 0
++    incorrect_count = 0
++    pending_count = 0
++    attempted_count = 0
++
++    for ev in evaluations:
++        if ev.evaluation_status in ('pending', 'pending_manual', 'pending_ai', 'ai_evaluated'):
++            pending_count += 1
++        elif ev.is_correct is True:
++            correct_count += 1
++        elif ev.is_correct is False:
++            incorrect_count += 1
++
++        if ev.student_answer is not None and str(ev.student_answer).strip() != '':
++            attempted_count += 1
++
++    if total_questions is None:
++        total_questions = len(evaluations)
++
++    unattempted_count = max(0, total_questions - attempted_count)
++    return {
++        'total_questions': total_questions,
++        'attempted_questions': attempted_count,
++        'correct_answers': correct_count,
++        'wrong_answers': incorrect_count,
++        'unattempted_questions': unattempted_count,
++        'pending_evaluations': pending_count,
++    }
+diff --git a/exams/tests_results_api_hotfix.py b/exams/tests_results_api_hotfix.py
+new file mode 100644
+index 0000000..244c8e2
+--- /dev/null
++++ b/exams/tests_results_api_hotfix.py
+@@ -0,0 +1,416 @@
++import os
++import tempfile
++import unittest
++from datetime import timedelta
++
++from django.apps import apps as django_apps
++from django.db import connections
++from django.utils import timezone
++from rest_framework.test import APIClient
++
++from accounts.models import Institute, User
++from exams.evaluation_service import EvaluationService
++from exams.models import Exam, ExamAttempt, QuestionEvaluation
++from exams.result_helpers import compute_attempt_evaluation_stats, sanitize_csv_cell
++from patterns.models import ExamPattern, PatternSection
++from questions.models import Question
++
++
++def _create_all_tables(alias):
++    conn = connections[alias]
++    with conn.schema_editor() as editor:
++        for app_config in django_apps.get_app_configs():
++            for model in app_config.get_models():
++                editor.create_model(model)
++
++
++class ExamResultsApiHotfixTests(unittest.TestCase):
++    @classmethod
++    def setUpClass(cls):
++        super().setUpClass()
++        cls._tmp = tempfile.TemporaryDirectory()
++        cls._orig_databases = connections.databases.copy()
++        db_cfg = {
++            **cls._orig_databases.get('default', {}),
++            'ENGINE': 'django.db.backends.sqlite3',
++            'NAME': os.path.join(cls._tmp.name, 'default.sqlite3'),
++        }
++        connections.databases['default'] = db_cfg
++        connections.settings['default'] = db_cfg
++        connections.close_all()
++        try:
++            del connections['default']
++        except Exception:
++            pass
++        _create_all_tables('default')
++
++    @classmethod
++    def tearDownClass(cls):
++        connections.close_all()
++        connections.databases.clear()
++        connections.databases.update(cls._orig_databases)
++        cls._tmp.cleanup()
++        super().tearDownClass()
++
++    def setUp(self):
++        self.client = APIClient()
++        self.inst1 = Institute.objects.create(name='Inst One')
++        self.inst2 = Institute.objects.create(name='Inst Two')
++
++        self.super_admin = User.objects.create_user(
++            username='sa1', email='sa1@inst1.com', password='Password123!',
++            role='super_admin', institute=self.inst1, first_name='Super', last_name='Admin'
++        )
++        self.other_admin = User.objects.create_user(
++            username='sa2', email='sa2@inst2.com', password='Password123!',
++            role='super_admin', institute=self.inst2, first_name='Other', last_name='Admin'
++        )
++        self.staff_user = User.objects.create_user(
++            username='staff1', email='staff1@inst1.com', password='Password123!',
++            role='staff', institute=self.inst1, first_name='Staff', last_name='User'
++        )
++        self.student1 = User.objects.create_user(
++            username='stu1', email='stu1@inst1.com', password='Password123!',
++            role='STUDENT', institute=self.inst1, first_name='Alice', last_name='Sharma'
++        )
++        self.student2 = User.objects.create_user(
++            username='stu2', email='stu2@inst1.com', password='Password123!',
++            role='student', institute=self.inst1, first_name='=Bob', last_name='Verma'
++        )
++
++        self.pattern = ExamPattern.objects.create(
++            name='Shared Pattern', institute=self.inst1, created_by=self.super_admin,
++            total_questions=2, total_marks=8, total_duration=60
++        )
++        self.sec1 = PatternSection.objects.create(
++            pattern=self.pattern, name='Physics 1', subject='Physics',
++            start_question=1, end_question=2, marks_per_question=4, negative_marking=1
++        )
++        self.sec2 = PatternSection.objects.create(
++            pattern=self.pattern, name='Physics 2', subject='Physics',
++            start_question=3, end_question=4, marks_per_question=4, negative_marking=1
++        )
++
++        now = timezone.now()
++        self.exam1 = Exam.objects.create(
++            title='Exam One', institute=self.inst1, created_by=self.super_admin,
++            pattern=self.pattern, start_date=now - timedelta(hours=2),
++            end_date=now + timedelta(hours=2), duration_minutes=60,
++            show_result_after_exam_end=True
++        )
++        self.exam2 = Exam.objects.create(
++            title='Exam Two', institute=self.inst1, created_by=self.super_admin,
++            pattern=self.pattern, start_date=now - timedelta(hours=5),
++            end_date=now - timedelta(hours=1), duration_minutes=60,
++            show_result_after_exam_end=True
++        )
++
++        self.q1_exam1 = Question.objects.create(
++            exam=self.exam1, institute=self.inst1, pattern_section_id=self.sec1.id, question_number=1,
++            question_text='Q1 E1', question_type='single_mcq', correct_answer='A',
++            marks=4, negative_marks=1, subject='Physics', created_by=self.super_admin
++        )
++        self.q2_exam1 = Question.objects.create(
++            exam=self.exam1, institute=self.inst1, pattern_section_id=self.sec2.id, question_number=2,
++            question_text='Q2 E1', question_type='numerical', correct_answer='0',
++            marks=4, negative_marks=1, subject='Physics', created_by=self.super_admin
++        )
++        self.q1_exam2 = Question.objects.create(
++            exam=self.exam2, institute=self.inst1, pattern_section_id=self.sec1.id, question_number=1,
++            question_text='Q1 E2', question_type='single_mcq', correct_answer='B',
++            marks=4, negative_marks=1, subject='Physics', created_by=self.super_admin
++        )
++
++        self.attempt1 = ExamAttempt.objects.create(
++            exam=self.exam1, student=self.student1, attempt_number=1,
++            status='submitted', score=4, percentage=50, rank=2,
++            submitted_at=now - timedelta(minutes=10)
++        )
++        self.attempt2 = ExamAttempt.objects.create(
++            exam=self.exam2, student=self.student2, attempt_number=1,
++            status='submitted', score=8, percentage=100, rank=1,
++            submitted_at=now - timedelta(hours=2)
++        )
++
++    def tearDown(self):
++        QuestionEvaluation.objects.all().delete()
++        ExamAttempt.objects.all().delete()
++        Question.objects.all().delete()
++        Exam.objects.all().delete()
++        PatternSection.objects.all().delete()
++        ExamPattern.objects.all().delete()
++        User.objects.all().delete()
++        Institute.objects.all().delete()
++
++    def test_student_gets_own_history_and_cannot_tamper_score(self):
++        self.client.force_authenticate(user=self.student1)
++        resp = self.client.get('/api/exams/attempts/')
++        self.assertEqual(resp.status_code, 200)
++        data = resp.data['results'] if isinstance(resp.data, dict) and 'results' in resp.data else resp.data
++        self.assertEqual(len(data), 1)
++        self.assertEqual(data[0]['id'], self.attempt1.id)
++        self.assertIsNone(data[0]['score'])
++
++        patch_resp = self.client.patch(f'/api/exams/attempts/{self.attempt1.id}/', {'score': 999}, format='json')
++        self.assertEqual(patch_resp.status_code, 200)
++        self.attempt1.refresh_from_db()
++        self.assertEqual(float(self.attempt1.score), 4.0)
++
++    def test_cross_institute_and_staff_access_rejected(self):
++        self.client.force_authenticate(user=self.other_admin)
++        self.assertEqual(self.client.get(f'/api/exams/attempts/{self.attempt1.id}/results/').status_code, 403)
++        self.assertEqual(self.client.get(f'/api/exams/exams/{self.exam1.id}/results-dashboard/').status_code, 403)
++
++        self.client.force_authenticate(user=self.staff_user)
++        self.assertEqual(self.client.get(f'/api/exams/attempts/{self.attempt1.id}/results/').status_code, 403)
++
++    def test_grading_excludes_stale_evaluation_from_another_exam(self):
++        self.sec2.start_question, self.sec2.end_question = 24, 25
++        self.sec2.save(update_fields=['start_question', 'end_question'])
++        self.sec1.end_question = 23
++        self.sec1.save(update_fields=['end_question'])
++        self.q2_exam1.question_number = 25
++        self.q2_exam1.save(update_fields=['question_number'])
++        questions = [self.q1_exam1, self.q2_exam1]
++        for number in range(2, 25):
++            questions.append(Question.objects.create(
++                exam=self.exam1, institute=self.inst1, created_by=self.super_admin,
++                pattern_section_id=self.sec1.id, subject='Physics', question_number=number,
++                question_type='single_mcq', correct_answer='A', marks=4,
++                question_text=f'Paper question {number}',
++            ))
++        QuestionEvaluation.objects.create(
++            attempt=self.attempt1, question=self.q1_exam2, question_number=1,
++            max_marks=4, marks_obtained=4, evaluation_status='auto_evaluated',
++        )
++        answers = {str(question.id): question.correct_answer for question in questions}
++        self.client.force_authenticate(self.super_admin)
++        response = self.client.post(
++            f'/api/exams/evaluation/attempts/{self.attempt1.id}/evaluate/',
++            {'answers': answers}, format='json',
++        )
++        self.assertEqual(response.status_code, 200, response.data)
++        self.assertEqual(float(response.data['percentage']), 100)
++
++    def test_unpublished_attempt_is_excluded_from_student_analytics(self):
++        self.client.force_authenticate(self.student1)
++        self.attempt1.percentage = 100
++        self.attempt1.save(update_fields=['percentage'])
++        for prefix in ('/api/student-analytics/', '/api/exams/student-analytics/'):
++            with self.subTest(prefix=prefix):
++                detail = self.client.get(f'{prefix}exam/{self.attempt1.id}/').json()
++                self.assertEqual(detail['status'], 'hidden')
++                self.assertNotIn('question_analysis', detail)
++                overview = self.client.get(f'{prefix}overview/').json()
++                self.assertEqual(overview['performance_trend'], [])
++                self.assertIsNone(overview['recent_activity'][0]['score'])
++                self.assertEqual(self.client.get(f'{prefix}trends/').json()['daily_performance'], {})
++                self.assertEqual(self.client.get(f'{prefix}weak-areas/').json()['subject_weak_areas'], [])
++                achievements = self.client.get(f'{prefix}achievements/').json()['achievements']
++                self.assertNotIn('perfect_score', {item['id'] for item in achievements})
++
++    def test_published_analytics_detail_uses_attempt_id_and_preserves_zero(self):
++        self.client.force_authenticate(self.student1)
++        attempt = ExamAttempt.objects.create(
++            exam=self.exam2, student=self.student1, attempt_number=1,
++            status='submitted', score=0, percentage=0, submitted_at=timezone.now(),
++        )
++        self.assertNotEqual(attempt.id, attempt.exam_id)
++        prefix = '/api/student-analytics/'
++        overview = self.client.get(f'{prefix}overview/').json()
++        row = overview['performance_trend'][0]
++        self.assertEqual((row['exam_id'], row['attempt_id']), (self.exam2.id, attempt.id))
++        self.assertEqual(overview['overview']['graded_attempts'], 1)
++        self.assertEqual(overview['overview']['lowest_score'], 0)
++        self.assertIsNone(overview['overview']['current_rank'])
++        detail = self.client.get(f"{prefix}exam/{row['attempt_id']}/").json()
++        self.assertEqual(detail['performance_summary']['percentage'], 0)
++        other = self.client.get(f'{prefix}exam/{self.attempt2.id}/')
++        self.assertEqual(other.status_code, 404)
++
++    def test_latest_attempt_hides_score_before_exam_end(self):
++        self.client.force_authenticate(user=self.student1)
++        resp = self.client.get(f'/api/exams/exams/{self.exam1.id}/attempts/latest/')
++        self.assertEqual(resp.status_code, 200)
++        self.assertTrue(resp.data['results_hidden'])
++        self.assertIsNone(resp.data['score'])
++        self.assertIsNone(resp.data['percentage'])
++
++    def test_evaluation_isolation_and_zero_answer_stats(self):
++        svc = EvaluationService(self.attempt1)
++        qs = svc._get_exam_questions()
++        self.assertEqual({q.id for q in qs}, {self.q1_exam1.id, self.q2_exam1.id})
++
++        QuestionEvaluation.objects.create(
++            attempt=self.attempt1, question=self.q1_exam1, question_number=1,
++            student_answer='B', is_correct=False, marks_obtained=-1, max_marks=4,
++            evaluation_status='auto_evaluated'
++        )
++        QuestionEvaluation.objects.create(
++            attempt=self.attempt1, question=self.q2_exam1, question_number=2,
++            student_answer='0', is_correct=True, marks_obtained=4, max_marks=4,
++            evaluation_status='auto_evaluated'
++        )
++        stats = compute_attempt_evaluation_stats(self.attempt1, total_questions=2)
++        self.assertEqual(stats['attempted_questions'], 2)
++        self.assertEqual(stats['correct_answers'], 1)
++        self.assertEqual(stats['wrong_answers'], 1)
++        self.assertEqual(stats['unattempted_questions'], 0)
++
++    def test_dashboard_ranking_subject_totals_and_pagination(self):
++        self.client.force_authenticate(user=self.super_admin)
++        bad = self.client.get(f'/api/exams/exams/{self.exam1.id}/results-dashboard/?page_size=abc')
++        self.assertEqual(bad.status_code, 400)
++
++        ok = self.client.get(f'/api/exams/exams/{self.exam1.id}/results-dashboard/?search=Alice')
++        self.assertEqual(ok.status_code, 200)
++        rows = ok.data['results']['results'] if isinstance(ok.data['results'], dict) else ok.data['results']
++        self.assertEqual(rows[0]['rank'], 2)
++        subject_totals = ok.data.get('subject_totals') or ok.data.get('exam', {}).get('subject_totals', {})
++        if subject_totals:
++            self.assertEqual(subject_totals['Physics']['questions'], 4)
++            self.assertEqual(subject_totals['Physics']['total_marks'], 16.0)
++
++    def test_csv_export_format_param_and_formula_sanitization(self):
++        self.client.force_authenticate(user=self.super_admin)
++        resp = self.client.get('/api/exams/attempts/export/?format=csv')
++        self.assertEqual(resp.status_code, 200)
++        self.assertIn('text/csv', resp['Content-Type'])
++        body = resp.content.decode('utf-8')
++        self.assertIn("'=Bob Verma", body)
++        self.assertEqual(sanitize_csv_cell('=CMD()'), "'=CMD()")
++
++
++class ExamResultsMultiTenantIsolationTests(unittest.TestCase):
++    """Genuine two-DB test: shared 'default' vs dedicated 'tenant_1' (no accounts_user in tenant_1)."""
++
++    @classmethod
++    def setUpClass(cls):
++        super().setUpClass()
++        cls._tmp = tempfile.TemporaryDirectory()
++        cls._orig_databases = connections.databases.copy()
++        cls._orig_settings = dict(connections.settings)
++
++        default_cfg = {
++            **cls._orig_databases.get('default', {}),
++            'ENGINE': 'django.db.backends.sqlite3',
++            'NAME': os.path.join(cls._tmp.name, 'shared_default.sqlite3'),
++        }
++        tenant_cfg = {
++            **cls._orig_databases.get('default', {}),
++            'ENGINE': 'django.db.backends.sqlite3',
++            'NAME': os.path.join(cls._tmp.name, 'dedicated_tenant_1.sqlite3'),
++        }
++        from django.conf import settings
++        connections.databases['default'] = default_cfg
++        connections.databases['tenant_1'] = tenant_cfg
++        connections.settings['default'] = default_cfg
++        connections.settings['tenant_1'] = tenant_cfg
++        settings.DATABASES['tenant_1'] = tenant_cfg
++        connections.close_all()
++        for alias in ('default', 'tenant_1'):
++            try:
++                del connections[alias]
++            except Exception:
++                pass
++
++        # Shared DB: only auth/accounts/admin/contenttypes/sessions (+ cross-DB M2M through if needed)
++        with connections['default'].schema_editor() as editor:
++            for app_label in ('contenttypes', 'auth', 'admin', 'sessions', 'accounts'):
++                for model in django_apps.get_app_config(app_label).get_models():
++                    editor.create_model(model)
++            if Exam.allowed_users.through._meta.db_table not in connections['default'].introspection.table_names():
++                editor.create_model(Exam.allowed_users.through)
++
++        # Tenant DB: only tenant examination apps (NO accounts_user or accounts_institute!)
++        with connections['tenant_1'].schema_editor() as editor:
++            for app_label in ('patterns', 'questions', 'exams', 'omr', 'timetable', 'billing'):
++                for model in django_apps.get_app_config(app_label).get_models():
++                    if model._meta.db_table not in connections['tenant_1'].introspection.table_names():
++                        editor.create_model(model)
++            if Exam.allowed_users.through._meta.db_table not in connections['tenant_1'].introspection.table_names():
++                editor.create_model(Exam.allowed_users.through)
++            for model in django_apps.get_app_config('accounts').get_models():
++                if model._meta.db_table not in ('accounts_user', 'accounts_institute', 'accounts_userinstitutemembership'):
++                    if model._meta.db_table not in connections['tenant_1'].introspection.table_names():
++                        editor.create_model(model)
++
++    @classmethod
++    def tearDownClass(cls):
++        from accounts.utils import clear_current_db
++        clear_current_db()
++        connections.close_all()
++        connections.databases.clear()
++        connections.databases.update(cls._orig_databases)
++        connections.settings.clear()
++        connections.settings.update(cls._orig_settings)
++        for alias in ('default', 'tenant_1'):
++            try:
++                del connections[alias]
++            except Exception:
++                pass
++        cls._tmp.cleanup()
++        super().tearDownClass()
++
++    def test_two_db_results_queries_and_numerical_zero_eval(self):
++        from accounts.utils import clear_current_db, set_current_db
++
++        # Verify accounts_user does NOT exist in tenant_1
++        with connections['tenant_1'].cursor() as cur:
++            cur.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='accounts_user'")
++            self.assertIsNone(cur.fetchone())
++
++        inst = Institute.objects.using('default').create(name='Tenant Inst', db_name='tenant_1')
++        admin = User.objects.db_manager('default').create_user(
++            username='t_admin', email='t_admin@inst.com', password='Password123!',
++            role='super_admin', institute=inst, first_name='Tenant', last_name='Admin'
++        )
++        student = User.objects.db_manager('default').create_user(
++            username='t_stu', email='t_stu@inst.com', password='Password123!',
++            role='student', institute=inst, first_name='Zara', last_name='Khan'
++        )
++
++        set_current_db('tenant_1')
++        try:
++            now = timezone.now()
++            pattern = ExamPattern.objects.using('tenant_1').create(
++                name='T Pattern', institute_id=inst.id, created_by_id=admin.id,
++                total_questions=1, total_marks=4, total_duration=30
++            )
++            exam = Exam.objects.using('tenant_1').create(
++                title='T Exam', institute_id=inst.id, created_by_id=admin.id,
++                pattern=pattern, start_date=now - timedelta(hours=2),
++                end_date=now - timedelta(hours=1), duration_minutes=30,
++                show_result_after_exam_end=True
++            )
++            q_num = Question.objects.using('tenant_1').create(
++                exam=exam, institute_id=inst.id, question_number=1,
++                question_text='0?', question_type='numerical', correct_answer='0',
++                marks=4, negative_marks=1, subject='Math', created_by_id=admin.id
++            )
++            attempt = ExamAttempt.objects.using('tenant_1').create(
++                exam=exam, student_id=student.id, attempt_number=1,
++                status='submitted', score=4, percentage=100, rank=1,
++                submitted_at=now - timedelta(minutes=30)
++            )
++
++            # Numerical 0 & "0" evaluation
++            svc = EvaluationService(attempt)
++            res_int = svc.evaluate_attempt({str(q_num.id): 0})
++            self.assertEqual(res_int['final_score'], 4.0)
++            res_str = svc.evaluate_attempt({str(q_num.id): '0'})
++            self.assertEqual(res_str['final_score'], 4.0)
++
++            from unittest import mock
++            client = APIClient()
++            client.force_authenticate(user=admin)
++
++            # All 5 endpoints must succeed without cross-DB join errors
++            with mock.patch('accounts.tenant_middleware.TenantMiddleware.__call__', lambda self_mw, req: self_mw.get_response(req)):
++                self.assertEqual(client.get('/api/exams/attempts/?student_name=Zara').status_code, 200)
++                self.assertEqual(client.get('/api/exams/attempts/?student_name=t_stu@inst.com').status_code, 200)
++                self.assertEqual(client.get(f'/api/exams/attempts/{attempt.id}/results/').status_code, 200)
++                self.assertEqual(client.get(f'/api/exams/exams/{exam.id}/results-dashboard/?search=Zara').status_code, 200)
++                self.assertEqual(client.get('/api/exams/attempts/export/?format=csv').status_code, 200)
++        finally:
++            clear_current_db()

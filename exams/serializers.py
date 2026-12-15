@@ -1,4 +1,4 @@
-from django.conf import settings
+from .share_urls import build_public_exam_share_url
 from django.utils import timezone
 from rest_framework import serializers
 from .models import (
@@ -205,10 +205,7 @@ class ExamSerializer(serializers.ModelSerializer):
         return exam
 
     def get_share_url(self, obj):
-        frontend_url = getattr(settings, 'FRONTEND_URL', '').rstrip('/')
-        if not frontend_url:
-            return None
-        return f"{frontend_url}/public-exam/{obj.public_access_token}"
+        return build_public_exam_share_url(obj)
 
 
 class ExamCreateSerializer(serializers.ModelSerializer):
@@ -330,10 +327,7 @@ class ExamCreateSerializer(serializers.ModelSerializer):
         return exam
 
     def get_share_url(self, obj):
-        frontend_url = getattr(settings, 'FRONTEND_URL', '').rstrip('/')
-        if not frontend_url:
-            return None
-        return f"{frontend_url}/public-exam/{obj.public_access_token}"
+        return build_public_exam_share_url(obj)
 
 
 class ExamAttemptSerializer(serializers.ModelSerializer):
@@ -490,9 +484,7 @@ class ExamStartSerializer(serializers.Serializer):
 
     def validate_exam_id(self, value):
         try:
-            exam = Exam.objects.get(id=value)
-            if not exam.is_active:
-                raise serializers.ValidationError("Exam is not currently active")
+            Exam.objects.get(id=value)
             return value
         except Exam.DoesNotExist:
             raise serializers.ValidationError("Exam not found")

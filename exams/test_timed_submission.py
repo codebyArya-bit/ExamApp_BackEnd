@@ -11,7 +11,7 @@ from patterns.models import ExamPattern, PatternSection
 from questions.models import Question
 
 
-class TimedSubmissionTests(APITestCase):
+class TimedSubmissionFixture:
     def make_fixture(self):
         institute = Institute.objects.create(name="Timed Submission Test Institute")
         users = get_user_model().objects
@@ -104,6 +104,8 @@ class TimedSubmissionTests(APITestCase):
         self.assertEqual(matching[0]["user_answer"], expected)
         return matching[0]
 
+
+class TimedSubmissionTests(TimedSubmissionFixture, APITestCase):
     def test_final_submission_persists_latest_answer(self):
         self.autosave_initial_answer()
         response = self.submit_latest_answer()

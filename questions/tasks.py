@@ -17,6 +17,99 @@ logger = logging.getLogger('extraction')
 # V3 extraction: Mathpix OCR + one structured Gemini call
 # ──────────────────────────────────────────────
 
+
+def _assign_questions_to_pattern_sections(kept, sections, exam, all_subjects):
+    """Assign extracted questions to pattern sections using remaining section capacity.
+
+    If a subject has an open section whose remaining capacity exactly equals the
+    extracted question count for that subject (e.g. 25Q -> Rest Questions 25/25,
+    5Q -> MCQ 5/5), route all of those questions to that exact-fit section.
+    Otherwise, prefer the section matching the printed question number when it still
+    has capacity, then overflow into the next open section for that subject.
+    """
+    from django.db.models import Count
+    from questions.models import Question
+    from questions.services.paper_extraction import map_subject
+
+    existing_counts = {}
+    if isinstance(getattr(exam, 'pk', None), int) and sections:
+        existing_counts = dict(
+            Question.objects.filter(
+                exam=exam,
+                is_active=True,
+                pattern_section_id__in=[sec.id for sec in sections],
+            )
+            .values('pattern_section_id')
+            .annotate(cnt=Count('id'))
+            .values_list('pattern_section_id', 'cnt')
+        )
+
+    remaining = {}
+    for sec in sections:
+        cap = max(0, int(sec.end_question) - int(sec.start_question) + 1)
+        remaining[sec.id] = max(0, cap - existing_counts.get(sec.id, 0))
+
+    by_subject = {}
+    for q in kept:
+        subj_key = (q.get('subject') or '').lower()
+        by_subject.setdefault(subj_key, []).append(q)
+
+    for subj_key, subj_qs in by_subject.items():
+        subj_sections = [
+            sec for sec in sections
+            if map_subject(sec.subject, all_subjects).lower() == subj_key
+        ]
+        open_sections = [sec for sec in subj_sections if remaining.get(sec.id, 0) > 0]
+
+        exact_fits = [sec for sec in open_sections if remaining.get(sec.id, 0) == len(subj_qs)]
+        if exact_fits:
+            # Prefer exact-fit section matching the majority question type
+            type_counts = {}
+            for q in subj_qs:
+                t = q.get('type')
+                type_counts[t] = type_counts.get(t, 0) + 1
+            chosen = next(
+                (sec for sec in exact_fits if type_counts.get(sec.question_type, 0) > 0),
+                exact_fits[0],
+            )
+            for q in subj_qs:
+                q['section'] = chosen
+            remaining[chosen.id] = 0
+            continue
+
+        for q in subj_qs:
+            num = q.get('number')
+            q_type = q.get('type')
+            chosen = None
+            if isinstance(num, int):
+                chosen = next(
+                    (
+                        sec for sec in open_sections
+                        if remaining.get(sec.id, 0) > 0
+                        and sec.start_question <= num <= sec.end_question
+                    ),
+                    None,
+                )
+            if chosen is None:
+                chosen = next(
+                    (
+                        sec for sec in open_sections
+                        if remaining.get(sec.id, 0) > 0 and sec.question_type == q_type
+                    ),
+                    None,
+                )
+            if chosen is None:
+                chosen = next((sec for sec in open_sections if remaining.get(sec.id, 0) > 0), None)
+
+            if chosen is not None:
+                remaining[chosen.id] -= 1
+            elif isinstance(num, int):
+                chosen = next(
+                    (sec for sec in subj_sections if sec.start_question <= num <= sec.end_question),
+                    None,
+                )
+            q['section'] = chosen
+
 @shared_task(
     bind=True,
     name='questions.extract_questions_v3',
@@ -66,13 +159,14 @@ def extract_questions_v3_task(self, job_id: str, subjects: list = None, tenant_d
         keep = {map_subject(s, all_subjects).lower() for s in wanted}
         kept = [q for q in result.questions if not keep or q['subject'].lower() in keep]
 
-        # The pattern says which section (and so which question type) each number belongs to.
-        sections = list(job.pattern.sections.all()) if job.pattern else []
+        # Capacity-aware section assignment: match exact remaining capacity first (e.g. 25Q -> Rest Questions 25/25,
+        # 5Q -> MCQ 5/5), then fall back to question-number range / next open section for that subject.
+        sections = sorted(
+            list(job.pattern.sections.all()) if job.pattern else [],
+            key=lambda s: (getattr(s, 'start_question', 0), getattr(s, 'order', 0), getattr(s, 'id', 0)),
+        )
+        _assign_questions_to_pattern_sections(kept, sections, job.exam, all_subjects)
         for q in kept:
-            q['section'] = next((sec for sec in sections
-                                 if map_subject(sec.subject, all_subjects).lower() == q['subject'].lower()
-                                 and isinstance(q['number'], int)
-                                 and sec.start_question <= q['number'] <= sec.end_question), None)
             if q['section'] and q['section'].question_type != q['type']:
                 q['review'].append(f"pattern section '{q['section'].name}' expects {q['section'].question_type}, "
                                    f"extracted as {q['type']}")

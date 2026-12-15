@@ -96,24 +96,39 @@ class BulkImportService:
             # Create mapping dictionary for quick lookup
             mapping_dict = {m['extracted_question_id']: m for m in question_mappings}
             
-            # Pre-fetch pattern sections for resolution
+            # Pre-fetch pattern sections and their remaining capacities
             pattern_sections = []
+            section_remaining = {}
             if job.exam.pattern:
-                pattern_sections = list(job.exam.pattern.sections.all())
-                
+                pattern_sections = list(job.exam.pattern.sections.all().order_by('start_question', 'order', 'id'))
+                from django.db.models import Count
+                existing_counts = dict(
+                    Question.objects.filter(exam=job.exam, is_active=True, pattern_section_id__isnull=False)
+                    .values('pattern_section_id')
+                    .annotate(cnt=Count('id'))
+                    .values_list('pattern_section_id', 'cnt')
+                )
+                for sec in pattern_sections:
+                    cap = max(0, (sec.end_question - sec.start_question + 1) - existing_counts.get(sec.id, 0))
+                    section_remaining[sec.id] = cap
+
             def resolve_section(subject, q_type):
-                if not subject: return None
-                subject = subject.lower().strip()
-                # Try exact match on subject and type
-                for sec in pattern_sections:
-                    if sec.subject.lower().strip() == subject and sec.question_type == q_type:
+                if not subject:
+                    return None
+                subject_norm = subject.lower().strip()
+                matching = [s for s in pattern_sections if s.subject.lower().strip() == subject_norm]
+                open_matching = [s for s in matching if section_remaining.get(s.id, 0) > 0]
+                pool = open_matching or matching
+                for sec in pool:
+                    if sec.question_type == q_type:
+                        if sec.id in section_remaining:
+                            section_remaining[sec.id] = max(0, section_remaining[sec.id] - 1)
                         return sec
-                # Try match on subject only (fallback)
-                for sec in pattern_sections:
-                    if sec.subject.lower().strip() == subject:
-                        # Prefer section that accepts this type if generic "mixed" type exists? 
-                        # For now just take the first matching subject section
-                        return sec
+                if pool:
+                    sec = pool[0]
+                    if sec.id in section_remaining:
+                        section_remaining[sec.id] = max(0, section_remaining[sec.id] - 1)
+                    return sec
                 return None
 
             # Track next question number per section

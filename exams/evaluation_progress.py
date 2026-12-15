@@ -20,14 +20,19 @@ def evaluation_counts(evaluations):
 
 def refresh_evaluation_progress(exam):
     db_alias = exam._state.db
-    with transaction.atomic(using=db_alias):
-        progress, _ = EvaluationProgress.objects.using(db_alias).select_for_update().get_or_create(exam=exam)
-        counts = evaluation_counts(QuestionEvaluation.objects.using(db_alias).filter(attempt__exam=exam))
-        for field, value in counts.items():
-            setattr(progress, field, value)
-        progress.is_fully_evaluated = bool(progress.total_questions and not progress.pending_evaluation)
-        progress.evaluation_completed_at = (
-            progress.evaluation_completed_at or timezone.now() if progress.is_fully_evaluated else None
-        )
-        progress.save()
+    progress, _ = EvaluationProgress.objects.using(db_alias).get_or_create(exam=exam)
+    counts = evaluation_counts(QuestionEvaluation.objects.using(db_alias).filter(attempt__exam=exam))
+    is_fully_evaluated = bool(counts['total_questions'] and not counts['pending_evaluation'])
+    completed_at = (
+        (progress.evaluation_completed_at or timezone.now()) if is_fully_evaluated else None
+    )
+    EvaluationProgress.objects.using(db_alias).filter(pk=progress.pk).update(
+        **counts,
+        is_fully_evaluated=is_fully_evaluated,
+        evaluation_completed_at=completed_at,
+    )
+    for field, value in counts.items():
+        setattr(progress, field, value)
+    progress.is_fully_evaluated = is_fully_evaluated
+    progress.evaluation_completed_at = completed_at
     return progress
