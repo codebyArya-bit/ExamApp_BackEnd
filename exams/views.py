@@ -2,7 +2,7 @@ from rest_framework import generics, permissions, status
 from rest_framework.decorators import api_view, permission_classes, throttle_classes
 from rest_framework.response import Response
 from exam_flow_backend.throttling import PublicAccessAnonRateThrottle
-from django.db import transaction, IntegrityError
+from django.db import connections, transaction, IntegrityError
 from django.utils import timezone
 from django.db.models import Q, Count, Avg, Sum, Value, Exists, OuterRef
 from django.db.models.functions import Concat
@@ -22,6 +22,8 @@ import io
 import uuid
 import pandas as pd
 from datetime import datetime, timedelta
+from functools import wraps
+from hashlib import sha256
 import statistics
 from reportlab.lib.pagesizes import letter, A4
 from reportlab.platypus import SimpleDocTemplate, Table, TableStyle, Paragraph, Spacer, PageBreak
@@ -62,6 +64,7 @@ from .evaluation_views import (
     update_evaluation_settings, get_pending_evaluations, batch_ai_evaluate
 )
 from .ai_proctoring import mediapipe_proctoring as proctoring_analyzer
+from .share_urls import build_public_exam_share_url
 from .pdf_utils import ensure_answer_sheet_pdf, generate_question_paper_pdf
 
 # proctoring_analyzer is now the MediaPipe system
@@ -508,69 +511,64 @@ class AllExamAttemptsListView(generics.ListAPIView):
 EXAM_TIME_EXPIRED_MESSAGE = 'The allotted time for this test has ended. Please contact the administrator.'
 
 
-def auto_submit_attempt_if_expired(attempt):
-    """ Helper to auto-submit an attempt if its time has run out """
-    if attempt.status != 'in_progress':
-        return False
-        
+def finalize_locked_attempt(attempt, final_status, answers):
+    """Persist and score the final answers while the caller owns the attempt lock."""
+    from .evaluation_service import EvaluationService
+    from .result_helpers import compute_attempt_evaluation_stats
+
+    now = timezone.now()
+    attempt.status = final_status
+    attempt.answers = answers
+    attempt.submitted_at = now
+    if attempt.started_at:
+        attempt.time_spent = max(0, int((now - attempt.started_at).total_seconds()))
+    attempt.save(update_fields=['status', 'answers', 'submitted_at', 'time_spent', 'updated_at'])
+
+    results = ExamResult.objects.using(attempt._state.db)
+    result, _ = results.update_or_create(
+        attempt=attempt,
+        defaults={'answers': answers, 'total_questions_attempted': sum(bool(a) for a in answers.values())},
+    )
+    evaluation = EvaluationService(attempt)
+    evaluation_result = evaluation.evaluate_attempt(answers)
+    stats = compute_attempt_evaluation_stats(attempt, total_questions=attempt.exam.total_questions)
+    result.total_questions_attempted = stats['attempted_questions']
+    result.total_correct_answers = stats['correct_answers']
+    result.total_wrong_answers = stats['wrong_answers']
+    result.total_unattempted = stats['unattempted_questions']
+    result.save(update_fields=[
+        'total_questions_attempted', 'total_correct_answers', 'total_wrong_answers', 'total_unattempted',
+    ])
+    attempt.score = evaluation_result['final_score']
+    attempt.percentage = evaluation.percentage_for_score(attempt.score)
+    attempt.save(update_fields=['score', 'percentage', 'updated_at'])
+    return result, evaluation_result
+
+
+def attempt_has_expired(attempt):
     now = timezone.now()
     exam = attempt.exam
-    
-    # Check if absolute exam end date has passed (plus grace period)
-    # Using grace period for late submission flexibility
-    absolute_deadline = exam.end_date + timedelta(minutes=exam.grace_period_minutes)
-    
-    # Check if individual student duration has passed
-    if attempt.started_at:
-        individual_deadline = attempt.started_at + timedelta(minutes=exam.duration_minutes)
-    else:
-        individual_deadline = absolute_deadline
-        
-    is_expired = now > absolute_deadline or now > individual_deadline
-    
-    if is_expired:
-        with transaction.atomic(using=attempt._state.db):
-            attempt = ExamAttempt.objects.using(attempt._state.db).select_for_update().get(pk=attempt.pk)
-            if attempt.status != 'in_progress':
-                return True
-            # Calculate final time spent
-            if attempt.started_at:
-                time_spent = (now - attempt.started_at).total_seconds()
-                attempt.time_spent = int(time_spent)
-            
-            attempt.status = 'auto_submitted'
-            attempt.submitted_at = now
-            attempt.save()
-            
-            from .models import ExamResult
-            from .evaluation_service import EvaluationService
-            
-            final_answers = attempt.answers if attempt.answers else {}
-            
-            result, _ = ExamResult.objects.update_or_create(
-                attempt=attempt,
-                defaults={
-                    'answers': final_answers,
-                    'total_questions_attempted': len([a for a in final_answers.values() if a])
-                }
-            )
-            
-            evaluation_service = EvaluationService(attempt)
-            evaluation_result = evaluation_service.evaluate_attempt(final_answers)
+    return (
+        now > exam.end_date + timedelta(minutes=exam.grace_period_minutes)
+        or (attempt.started_at is not None
+            and now > attempt.started_at + timedelta(minutes=exam.duration_minutes))
+    )
 
-            from .result_helpers import compute_attempt_evaluation_stats
-            eval_stats = compute_attempt_evaluation_stats(attempt, total_questions=exam.total_questions)
-            result.total_questions_attempted = eval_stats['attempted_questions']
-            result.total_correct_answers = eval_stats['correct_answers']
-            result.total_wrong_answers = eval_stats['wrong_answers']
-            result.total_unattempted = eval_stats['unattempted_questions']
-            result.save()
-            
-            attempt.score = evaluation_result['final_score']
-            attempt.percentage = evaluation_service.percentage_for_score(evaluation_result['final_score'])
-            attempt.save()
-            return True
-    return False
+
+def auto_submit_attempt_if_expired(attempt):
+    if attempt.status != 'in_progress' or not attempt_has_expired(attempt):
+        return False
+    with transaction.atomic(using=attempt._state.db):
+        locked = ExamAttempt.objects.using(attempt._state.db).select_for_update().get(pk=attempt.pk)
+        if locked.status == 'in_progress' and attempt_has_expired(locked):
+            finalize_locked_attempt(locked, 'auto_submitted', locked.answers or {})
+        return locked.status != 'in_progress'
+
+
+def expire_locked_attempt(attempt):
+    if attempt.status == 'in_progress' and attempt_has_expired(attempt):
+        finalize_locked_attempt(attempt, 'auto_submitted', attempt.answers or {})
+    return attempt.status == 'auto_submitted'
 
 
 class ExamAttemptDetailView(generics.RetrieveUpdateAPIView):
@@ -628,49 +626,87 @@ def start_exam(request):
     except Exam.DoesNotExist:
         return Response({'error': 'Exam not found'}, status=status.HTTP_404_NOT_FOUND)
     
-    # Check visibility scope access
-    if user.role in ['student', 'STUDENT']:
-        if not exam.can_student_access(user) and user not in exam.allowed_users.all():
+    with transaction.atomic(using=exam._state.db):
+        db = exam._state.db
+        # Keep this lock compatible with foreign-key writes from a concurrent finalizer.
+        no_key = connections[db].features.has_select_for_no_key_update
+        exam = Exam.objects.using(db).select_for_update(no_key=no_key).get(pk=exam.pk)
+        if _is_public_guest(user):
+            can_start = (
+                exam.is_public and user.institute_id == exam.institute_id
+                and PublicExamAccessLog.objects.filter(
+                    exam=exam, student_email__iexact=user.email,
+                    access_token=exam.public_access_token, status='granted',
+                ).exists()
+            )
+        else:
+            can_start = (
+                not user.is_student() or exam.can_student_access(user)
+                or exam.allowed_users.filter(pk=user.pk).exists()
+            )
+        if not can_start:
             return Response({'error': 'You are not authorized to take this exam'}, status=status.HTTP_403_FORBIDDEN)
-    
-    # Check if exam is active
-    if not exam.is_active:
-        return Response({'error': 'Exam is not currently active'}, status=status.HTTP_400_BAD_REQUEST)
 
-    
-    # Check existing attempts
-    existing_attempts = ExamAttempt.objects.filter(exam=exam, student=user)
-    completed_attempts = existing_attempts.filter(status__in=['submitted', 'auto_submitted', 'disqualified'])
-    
-    if completed_attempts.exists() and existing_attempts.count() >= exam.max_attempts:
-        return Response({
-            'error': 'You have already submitted this exam and no more attempts are allowed.'
-        }, status=status.HTTP_400_BAD_REQUEST)
-        
-    if existing_attempts.count() >= exam.max_attempts:
-        return Response({'error': 'Maximum attempts reached'}, status=status.HTTP_400_BAD_REQUEST)
-    
-    # Check for in-progress attempts
-    in_progress = existing_attempts.filter(status='in_progress').first()
-    if in_progress:
-        return Response({
-            'attempt': ExamAttemptSerializer(in_progress).data,
-            'message': 'You have an ongoing attempt'
-        })
-    
-    with transaction.atomic():
+        enforce_perms = bool(request.data.get('enforce_permissions'))
+        if exam.enable_webcam_proctoring:
+            cam_ok = request.data.get('camera_granted')
+            mic_ok = request.data.get('microphone_granted')
+            if cam_ok is False or mic_ok is False or (enforce_perms and not (cam_ok is True and mic_ok is True)):
+                return Response(
+                    {
+                        'error': 'Camera and microphone access are mandatory when webcam proctoring is enabled.',
+                        'code': 'proctoring_permissions_required',
+                    },
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+        if exam.require_fullscreen:
+            fs_ok = request.data.get('fullscreen_granted')
+            if fs_ok is False or (enforce_perms and fs_ok is not True):
+                return Response(
+                    {
+                        'error': 'Fullscreen access is required to start this exam.',
+                        'code': 'fullscreen_permission_required',
+                    },
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+
+        existing_attempts = ExamAttempt.objects.using(exam._state.db).filter(exam=exam, student=user)
+        in_progress = existing_attempts.select_for_update().filter(status='in_progress').first()
+        if in_progress:
+            if expire_locked_attempt(in_progress):
+                return Response({'error': EXAM_TIME_EXPIRED_MESSAGE, 'code': 'exam_time_expired'},
+                                status=status.HTTP_400_BAD_REQUEST)
+            return Response({
+                'attempt': ExamAttemptSerializer(in_progress).data,
+                'message': 'You have an ongoing attempt',
+            })
+
+        public_window = (
+            exam.is_public and exam.status == 'published'
+            and exam.start_date <= timezone.now() <= exam.end_date
+        )
+        if not (exam.is_active() or public_window):
+            return Response({'error': 'Exam is not currently active'}, status=status.HTTP_400_BAD_REQUEST)
+
+        attempt_count = existing_attempts.count()
+        if attempt_count >= exam.max_attempts:
+            if existing_attempts.filter(status__in=['submitted', 'auto_submitted', 'disqualified']).exists():
+                return Response({'error': 'You have already submitted this exam and no more attempts are allowed.'},
+                                status=status.HTTP_400_BAD_REQUEST)
+            return Response({'error': 'Maximum attempts reached'}, status=status.HTTP_400_BAD_REQUEST)
+
         attempt = ExamAttempt.objects.create(
             exam=exam,
             student=user,
-            attempt_number=existing_attempts.count() + 1,
+            attempt_number=attempt_count + 1,
+            fullscreen_required=exam.require_fullscreen,
             status='in_progress',
             started_at=timezone.now(),
             ip_address=request.META.get('REMOTE_ADDR'),
             user_agent=request.META.get('HTTP_USER_AGENT', '')
         )
         # Initialize proctoring immediately so snapshots can be stored
-        from .models import ExamProctoring
-        ExamProctoring.objects.create(attempt=attempt)
+        ExamProctoring.objects.create(attempt=attempt, webcam_enabled=exam.enable_webcam_proctoring)
         
         # Record usage
         from billing.utils import record_usage
@@ -739,78 +775,28 @@ def submit_exam(request):
         if attempt.status == 'auto_submitted':
             return Response({'error': EXAM_TIME_EXPIRED_MESSAGE, 'code': 'exam_time_expired'},
                             status=status.HTTP_400_BAD_REQUEST)
-        if attempt.status != 'in_progress':
-            return Response({'error': 'Exam is not in progress'}, status=status.HTTP_400_BAD_REQUEST)
-        # Calculate time spent
-        if attempt.started_at:
-            time_spent = (timezone.now() - attempt.started_at).total_seconds()
-            attempt.time_spent = int(time_spent)
-        
-        # Merge auto-saved answers with submitted answers
-        # Priority: submission answers > auto-saved answers
-        merged_answers = {}
-        if hasattr(attempt, 'answers') and attempt.answers:
-            # Start with auto-saved answers
-            merged_answers = dict(attempt.answers)
-        
-        # Override with submitted answers
-        if answers:
-            merged_answers.update(answers)
-        
-        # Use merged answers for evaluation
-        final_answers = merged_answers if merged_answers else answers
-        attempt.answers = final_answers
-        
-        # Update attempt status
-        is_disqualified = serializer.validated_data.get('is_disqualified', False)
-        
-        # Also check if violations actually reached the limit
-        if attempt.violations_count >= attempt.max_violations_allowed:
-            is_disqualified = True
+        if attempt.status == 'in_progress':
+            from .evaluation_service import ScoringIntegrityError
 
-        if is_disqualified:
-            attempt.status = 'disqualified'
+            final_answers = {**(attempt.answers or {}), **answers}
+            try:
+                result, evaluation_result = finalize_locked_attempt(attempt, 'submitted', final_answers)
+            except ScoringIntegrityError as exc:
+                transaction.set_rollback(True, using=attempts.db)
+                return Response(
+                    {'error': str(exc), 'code': 'scoring_integrity_error'},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+        elif attempt.status == 'disqualified':
+            # Older clients still submit when they detect the threshold locally.
+            # Acknowledge the finalized attempt without changing its saved answers.
+            result = ExamResult.objects.filter(attempt=attempt).first()
+            if result is None:
+                return Response({'error': 'Exam is not in progress'}, status=status.HTTP_400_BAD_REQUEST)
+            evaluation_result = {'final_score': attempt.score}
         else:
-            attempt.status = 'submitted'
-            
-        attempt.submitted_at = timezone.now()
-        attempt.save()
-        
-        # Create or update result record
-        result, created = ExamResult.objects.get_or_create(
-            attempt=attempt,
-            defaults={
-                'answers': final_answers,
-                'total_questions_attempted': len([a for a in final_answers.values() if a])
-            }
-        )
-        
-        if not created:
-            result.answers = final_answers
-            result.total_questions_attempted = len([a for a in final_answers.values() if a])
-            result.save()
-        
-        # Use the new evaluation system
-        from .evaluation_service import EvaluationService
-        evaluation_service = EvaluationService(attempt)
-        
-        # Pass the answers directly (evaluation service will handle format)
-        evaluation_result = evaluation_service.evaluate_attempt(final_answers)
-        
-        # Update result with evaluation data
-        from .result_helpers import compute_attempt_evaluation_stats
-        eval_stats = compute_attempt_evaluation_stats(attempt, total_questions=attempt.exam.total_questions)
-        result.total_questions_attempted = eval_stats['attempted_questions']
-        result.total_correct_answers = eval_stats['correct_answers']
-        result.total_wrong_answers = eval_stats['wrong_answers']
-        result.total_unattempted = eval_stats['unattempted_questions']
-        result.save()
-        
-        # Update attempt with initial score (auto-evaluated questions only)
-        attempt.score = evaluation_result['final_score']
-        attempt.percentage = evaluation_service.percentage_for_score(evaluation_result['final_score'])
-        attempt.save()
-    
+            return Response({'error': 'Exam is not in progress'}, status=status.HTTP_400_BAD_REQUEST)
+
     # Prepare response data
     response_data = {
         'attempt': ExamAttemptSerializer(attempt, context={'request': request}).data,
@@ -829,7 +815,8 @@ def submit_exam(request):
             'result': ExamResultSerializer(result).data,
             'evaluation_result': evaluation_result
         })
-        response_data['message'] = 'Exam submitted successfully. Evaluation in progress.'
+        if attempt.status == 'submitted':
+            response_data['message'] = 'Exam submitted successfully. Evaluation in progress.'
         
     return Response(response_data)
 
@@ -907,50 +894,176 @@ def exam_dashboard(request, exam_id):
 
 # Security and Proctoring APIs
 
+FOCUS_EVENTS = ('tab_hidden', 'tab_switch', 'window_blur')
+OPERATIONAL_EVENTS = ('camera_denied', 'camera_error', 'camera_blocked', 'snapshot_failed', 'fullscreen_error')
+FACE_EVENTS = (
+    'no_face', 'multiple_faces', 'looking_away', 'gaze_left', 'gaze_right', 'gaze_down',
+    'head_turned_left', 'head_turned_right', 'head_looking_up', 'head_looking_down', 'head_tilted',
+)
+
+
+def with_active_proctoring_attempt(handler):
+    @wraps(handler)
+    def wrapped(request, attempt_id):
+        attempts = ExamAttempt.objects.filter(pk=attempt_id, student_id=request.user.pk)
+        with transaction.atomic(using=attempts.db):
+            attempt = attempts.select_for_update().first()
+            if attempt is None:
+                return Response({'error': 'Exam attempt not found'}, status=status.HTTP_404_NOT_FOUND)
+            if expire_locked_attempt(attempt) or attempt.status != 'in_progress':
+                return Response({'error': 'Exam is not in progress'}, status=status.HTTP_400_BAD_REQUEST)
+            response = handler(request, attempt)
+        return response
+
+    return wrapped
+
+
+def append_proctoring_incident(attempt, event_type, severity='info', timestamp=None, details=None):
+    proctoring, _ = ExamProctoring.objects.get_or_create(attempt=attempt)
+    entry = {
+        'event_type': event_type,
+        'severity': severity,
+        'timestamp': (timestamp or timezone.now()).isoformat(),
+        'details': details if details is not None else {},
+    }
+    proctoring.incidents = [*(proctoring.incidents or []), entry][-200:]
+    proctoring.save(update_fields=['incidents'])
+    return entry
+
+
+def apply_proctoring_penalty(attempt):
+    attempt.violations_count += 1
+    attempt.save(update_fields=['violations_count'])
+    disqualified = (
+        attempt.proctoring_enabled
+        and attempt.violations_count >= attempt.max_violations_allowed
+    )
+    ExamProctoring.objects.update_or_create(
+        attempt=attempt,
+        defaults={'total_violations': attempt.violations_count, 'auto_disqualified': disqualified},
+    )
+    if disqualified:
+        finalize_locked_attempt(attempt, 'disqualified', attempt.answers or {})
+    return disqualified
+
+
+def record_client_violation(attempt, event_type, payload, metadata, screenshot=None):
+    """Apply the saved policy and correlate reports while holding the attempt lock."""
+    exam = attempt.exam
+    metadata = dict(metadata) if isinstance(metadata, dict) else {}
+    key = str(metadata.get('keyCombo', '')).lower()
+    if event_type == 'keyboard_shortcut':
+        if key in ('alt+tab', 'ctrl+tab', 'ctrl+w', 'ctrl+t', 'ctrl+n'):
+            event_type = 'tab_switch'
+        elif key in ('ctrl+c', 'ctrl+v', 'ctrl+x', 'meta+c', 'meta+v', 'meta+x'):
+            event_type = 'copy_paste'
+    requires_restriction = {
+        **dict.fromkeys(FOCUS_EVENTS, not exam.allow_tab_switching),
+        'fullscreen_exit': exam.require_fullscreen,
+        'copy_paste': exam.disable_copy_paste,
+        'right_click': exam.disable_right_click,
+        'keyboard_shortcut': (
+            exam.disable_copy_paste or exam.require_fullscreen or exam.disable_right_click
+            or not exam.allow_tab_switching
+        ),
+    }
+    if event_type in OPERATIONAL_EVENTS or not requires_restriction.get(event_type, True):
+        return None, False
+
+    event_id = payload.get('event_id') or metadata.get('event_id')
+    timestamp = payload.get('timestamp') or metadata.get('timestamp')
+    from django.utils.dateparse import parse_datetime
+
+    try:
+        timestamp = parse_datetime(timestamp) if isinstance(timestamp, str) else None
+    except ValueError:
+        timestamp = None
+    if timestamp and timezone.is_naive(timestamp):
+        timestamp = timezone.make_aware(timestamp)
+    event_key = str(event_id)[:128] if isinstance(event_id, (str, int)) and event_id else None
+    timestamp_key = timestamp.timestamp() if timestamp else None
+
+    family = FOCUS_EVENTS if event_type in FOCUS_EVENTS else (event_type,)
+    existing = attempt.violations.filter(violation_type__in=family)
+    identities = {}
+    if event_key:
+        identities['event_' + sha256(f'id:{event_key}'.encode()).hexdigest()] = True
+    if timestamp_key is not None:
+        identities['event_' + sha256(f'time:{timestamp_key}'.encode()).hexdigest()] = True
+    for identity in identities:
+        if existing.filter(**{f'metadata__report_identities__{identity}': True}).exists():
+            return None, False
+
+    # Older clients report both blur and visibility changes without a shared ID.
+    # Ignore brief bursts, but preserve separately identified actions.
+    recent = existing.filter(timestamp__gte=timezone.now() - timedelta(seconds=2)).first()
+    if recent:
+        previous = recent.metadata if isinstance(recent.metadata, dict) else {}
+        if not (event_key and previous.get('report_event_id')):
+            previous_timestamp = previous.get('report_timestamp')
+            if timestamp_key is None or previous_timestamp is None or abs(timestamp_key - previous_timestamp) <= 1:
+                if identities:
+                    aliases = previous.get('report_identities')
+                    recent.metadata = {
+                        **previous,
+                        'report_identities': {**(aliases if isinstance(aliases, dict) else {}), **identities},
+                    }
+                    recent.save(update_fields=['metadata'])
+                return None, False
+
+    violation = ExamViolation.objects.create(
+        attempt=attempt,
+        violation_type='tab_switch' if event_type == 'tab_hidden' else event_type,
+        metadata={
+            **metadata, 'report_event_id': event_key, 'report_timestamp': timestamp_key,
+            'report_identities': identities,
+        },
+        screenshot=screenshot,
+    )
+    # Client reports can be reviewed, but only the server analyzer supplies
+    # face evidence that can affect an attempt.
+    penalized = (
+        attempt.proctoring_enabled
+        and event_type not in (*FACE_EVENTS, 'mobile_detected', 'audio_noise', 'audio_voice_detected')
+    )
+    return violation, apply_proctoring_penalty(attempt) if penalized else False
+
+
 @api_view(['POST'])
 @permission_classes([permissions.IsAuthenticated])
-def log_violation(request, attempt_id):
-    """Log a security violation during exam attempt"""
-    try:
-        attempt = ExamAttempt.objects.get(id=attempt_id, student=request.user)
-    except ExamAttempt.DoesNotExist:
-        return Response({'error': 'Exam attempt not found'}, status=status.HTTP_404_NOT_FOUND)
-    
-    if attempt.status != 'in_progress':
-        return Response({'error': 'Exam is not in progress'}, status=status.HTTP_400_BAD_REQUEST)
-    
-    serializer = ViolationLogSerializer(data=request.data, context={'attempt': attempt})
-    if serializer.is_valid():
-        violation = serializer.save()
-        
-        # Update violation count (EXCLUDING environmental noise and low-severity types)
-        # We only count 'Hard' violations like multiple faces, or no face.
-        # Audio is logged for human review but DOES NOT increase the penalty count.
-        SOFT_VIOLATIONS = ['audio_noise', 'audio_voice_detected']
-        if violation.violation_type not in SOFT_VIOLATIONS:
-            attempt.violations_count += 1
-            attempt.save(update_fields=['violations_count'])
-        
-        # Log activity
-        from accounts.utils import log_activity
-        log_activity(
-            institute=attempt.exam.institute,
-            log_type='violation',
-            title='Security Violation',
-            description=f'Student {attempt.student.get_full_name()} triggered a {violation.get_violation_type_display()} during "{attempt.exam.title}".',
-            user=attempt.student,
-            status='error',
-            request=request,
-            metadata={'violation_id': violation.id, 'attempt_id': attempt.id}
+@with_active_proctoring_attempt
+def log_violation(request, attempt):
+    payload = request.data
+    event_type = payload.get('violation_type')
+    if event_type in OPERATIONAL_EVENTS:
+        append_proctoring_incident(attempt, event_type, details=payload.get('metadata', {}))
+        violation, disqualified = None, False
+    else:
+        serializer = ViolationLogSerializer(data=payload)
+        serializer.is_valid(raise_exception=True)
+        data = serializer.validated_data
+        violation, disqualified = record_client_violation(
+            attempt, data['violation_type'], payload, data['metadata'], data.get('screenshot'),
         )
+        if violation:
+            from accounts.utils import log_activity
 
-        return Response({
-            'violation_logged': True,
-            'violation_count': attempt.violations_count,
-            'auto_disqualified': False
-        }, status=status.HTTP_200_OK)
-    
-    return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
+            transaction.on_commit(
+                lambda: log_activity(
+                    institute=attempt.exam.institute,
+                    log_type='violation',
+                    title='Security Violation',
+                    description=f'{violation.get_violation_type_display()} during "{attempt.exam.title}".',
+                    user=request.user, status='error', request=request,
+                    metadata={'violation_id': violation.id, 'attempt_id': attempt.id},
+                ),
+                using=attempt._state.db, robust=True,
+            )
+    return Response({
+        'violation_logged': bool(violation),
+        'violation_count': attempt.violations_count,
+        'auto_disqualified': disqualified,
+    })
 
 
 @api_view(['POST'])
@@ -966,7 +1079,7 @@ def auto_save_answers(request, attempt_id):
         attempt = attempts.select_for_update().first()
         if attempt is None:
             return Response({'error': 'Exam attempt not found'}, status=status.HTTP_404_NOT_FOUND)
-        if attempt.status == 'auto_submitted':
+        if expire_locked_attempt(attempt):
             return Response({'error': EXAM_TIME_EXPIRED_MESSAGE, 'code': 'exam_time_expired'},
                             status=status.HTTP_400_BAD_REQUEST)
         if attempt.status != 'in_progress':
@@ -986,15 +1099,9 @@ def auto_save_answers(request, attempt_id):
 @permission_classes([permissions.IsAuthenticated])
 def get_violations(request, attempt_id):
     """Get violation history for an exam attempt"""
-    try:
-        # Allow students to view their own violations, admins to view any violations
-        if request.user.role in ['student', 'STUDENT']:
-            attempt = ExamAttempt.objects.get(id=attempt_id, student=request.user)
-        else:
-            attempt = ExamAttempt.objects.get(id=attempt_id)
-    except ExamAttempt.DoesNotExist:
-        return Response({'error': 'Exam attempt not found'}, status=status.HTTP_404_NOT_FOUND)
-    
+    from .result_helpers import scope_result_attempts
+
+    attempt = get_object_or_404(scope_result_attempts(ExamAttempt.objects.all(), request.user), pk=attempt_id)
     violations = ExamViolation.objects.filter(attempt=attempt)
     serializer = ExamViolationSerializer(violations, many=True)
     
@@ -1007,245 +1114,207 @@ def get_violations(request, attempt_id):
 
 @api_view(['POST'])
 @permission_classes([permissions.IsAuthenticated])
-def upload_snapshot(request, attempt_id):
-    """
-    Robust upload for proctoring snapshots. Ensures images are saved and analyzed.
-    Accepts both full data URI (data:image/jpeg;base64,...) and raw base64 strings.
-    """
-    import base64
-    import traceback
-    from django.core.files.base import ContentFile
-    from django.utils import timezone as tz_utils
+@with_active_proctoring_attempt
+def upload_snapshot(request, attempt):
+    from binascii import Error as Base64Error
+    from PIL import Image
+    from django.utils.dateparse import parse_datetime
 
-    print(f"[SNAPSHOT] POST /attempts/{attempt_id}/proctoring/snapshot/ by user={request.user.id}")
+    if not attempt.exam.enable_webcam_proctoring:
+        return Response({'error': 'Webcam proctoring is disabled'}, status=status.HTTP_400_BAD_REQUEST)
+
+    payload = request.data
+    image_data = payload.get('image_data') or payload.get('snapshot') or payload.get('image')
+    try:
+        if not isinstance(image_data, str):
+            raise ValueError('Image data is required')
+        encoded = image_data.split(';base64,', 1)[-1]
+        img_bytes = base64.b64decode(''.join(encoded.split()), validate=True)
+        with Image.open(io.BytesIO(img_bytes)) as image:
+            extension = {'JPEG': 'jpg', 'PNG': 'png', 'WEBP': 'webp'}[image.format]
+            image.verify()
+    except (ValueError, KeyError, OSError, Base64Error, Image.DecompressionBombError):
+        append_proctoring_incident(attempt, 'snapshot_failed', details={'stage': 'decode'})
+        return Response({'error': 'A valid JPEG, PNG or WebP image is required'},
+                        status=status.HTTP_400_BAD_REQUEST)
+
+    digest = sha256(img_bytes).hexdigest()
+    snapshots = ProctoringSnapshot.objects.filter(attempt=attempt)
+    snapshot = snapshots.filter(metadata__content_sha256=digest).first()
+    if snapshot:
+        return snapshot_response(attempt, snapshot, False)
+
+    timestamp_raw = payload.get('timestamp')
+    try:
+        timestamp = parse_datetime(timestamp_raw) if isinstance(timestamp_raw, str) else None
+    except ValueError:
+        timestamp = None
+    if timestamp and timezone.is_naive(timestamp):
+        timestamp = timezone.make_aware(timestamp)
+    metadata = payload.get('metadata')
+    metadata = dict(metadata) if isinstance(metadata, dict) else {}
+    metadata['content_sha256'] = digest
+    try:
+        with transaction.atomic(using=attempt._state.db):
+            snapshot = snapshots.create(
+                attempt=attempt,
+                image=ContentFile(img_bytes, name=f'snap_{attempt.pk}_{digest[:16]}.{extension}'),
+                timestamp=timestamp or timezone.now(), metadata=metadata,
+                analysis={'status': 'pending'}, stored_reason='monitoring',
+            )
+    except Exception:
+        logger.exception('Could not store proctoring snapshot for attempt %s', attempt.pk)
+        append_proctoring_incident(attempt, 'snapshot_failed', details={'stage': 'storage'})
+        return Response({'error': 'Snapshot storage failed'}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
 
     try:
-        # Allow lookup by attempt_id — student must own the attempt or be admin
-        try:
-            attempt = ExamAttempt.objects.get(id=attempt_id, student=request.user)
-        except ExamAttempt.DoesNotExist:
-            print(f"[SNAPSHOT] Attempt {attempt_id} not found for user {request.user.id}")
-            return Response({'error': 'Exam attempt not found or not owned by this user'}, status=status.HTTP_404_NOT_FOUND)
+        analysis = proctoring_analyzer.analyze_snapshot(image_data)
+    except Exception:
+        logger.exception('Snapshot analysis failed for attempt %s', attempt.pk)
+        analysis = {'status': 'analysis_error', 'success': False}
+    if not analysis.get('success'):
+        append_proctoring_incident(attempt, 'snapshot_failed', details={'stage': 'analysis'})
 
-        if attempt.status not in ('in_progress', 'started'):
-            print(f"[SNAPSHOT] Attempt {attempt_id} has status={attempt.status}, still saving snapshot.")
+    evidence = {}
+    if analysis.get('success'):
+        evidence = {item['type']: item for item in analysis.get('violations', []) if item.get('type') in FACE_EVENTS}
+    snapshot.analysis = analysis
+    snapshot.has_violations = bool(evidence)
+    snapshot.stored_reason = 'violation_detected' if evidence else 'monitoring'
+    snapshot.save(update_fields=['analysis', 'has_violations', 'stored_reason'])
+    for event_type, item in evidence.items():
+        ExamViolation.objects.create(
+            attempt=attempt, violation_type=event_type,
+            metadata={'snapshot_id': snapshot.pk, 'confidence': item.get('confidence'), 'message': item.get('message')},
+        )
 
-        # 1. Extract fields — be flexible with field names
-        image_data = request.data.get('image_data') or request.data.get('snapshot') or request.data.get('image')
-        metadata = request.data.get('metadata', {})
-        timestamp_raw = request.data.get('timestamp')
+    proctoring, _ = ExamProctoring.objects.get_or_create(attempt=attempt)
+    proctoring.snapshots = [*(proctoring.snapshots or []), {
+        'id': snapshot.pk, 'timestamp': snapshot.timestamp.isoformat(),
+        'has_violations': snapshot.has_violations, 'source': 'file_storage',
+    }]
+    proctoring.save(update_fields=['snapshots'])
+    disqualified = apply_proctoring_penalty(attempt) if evidence and attempt.proctoring_enabled else False
+    return snapshot_response(attempt, snapshot, disqualified)
 
-        print(f"[SNAPSHOT] image_data present: {bool(image_data)}, length: {len(image_data) if image_data else 0}")
 
-        if not image_data:
-            return Response({'error': 'No image data provided. Send as image_data field.'}, status=status.HTTP_400_BAD_REQUEST)
+def snapshot_response(attempt, snapshot, disqualified):
+    return Response({
+        'status': 'success',
+        'id': snapshot.pk,
+        'violations_count': attempt.violations_count,
+        'violation_count': attempt.violations_count,
+        'analysis_completed': snapshot.analysis.get('success', False),
+        'has_violations': snapshot.has_violations,
+        'auto_disqualified': disqualified,
+    }, status=status.HTTP_201_CREATED)
 
-        # 2. Parse timestamp safely
-        try:
-            if timestamp_raw:
-                from django.utils.dateparse import parse_datetime
-                ts = parse_datetime(timestamp_raw)
-                timestamp_dt = ts if ts else tz_utils.now()
-            else:
-                timestamp_dt = tz_utils.now()
-        except Exception:
-            timestamp_dt = tz_utils.now()
 
-        # 3. Decode Image — handle both full data URI and raw base64
-        try:
-            if ';base64,' in image_data:
-                # Full data URI: data:image/jpeg;base64,/9j/...
-                header, imgstr = image_data.split(';base64,', 1)
-                ext = header.split('/')[-1].lower()
-                ext = ext if ext in ('jpeg', 'jpg', 'png', 'webp') else 'jpg'
-            else:
-                # Raw base64 string
-                imgstr = image_data
-                ext = 'jpg'
-
-            img_bytes = base64.b64decode(imgstr)
-            filename = f"snap_{attempt_id}_{int(tz_utils.now().timestamp())}.{ext}"
-            image_content = ContentFile(img_bytes, name=filename)
-            print(f"[SNAPSHOT] Decoded image: {len(img_bytes)} bytes, filename: {filename}")
-        except Exception as e:
-            print(f"[SNAPSHOT] DECODE FAILED: {e}\n{traceback.format_exc()}")
-            return Response({'error': f'Image decoding failed: {str(e)}'}, status=status.HTTP_400_BAD_REQUEST)
-
-        # 4. Save Snapshot FIRST — prioritize storage before any analysis
-        try:
-            snapshot_obj = ProctoringSnapshot.objects.create(
-                attempt=attempt,
-                image=image_content,
-                timestamp=timestamp_dt,
-                metadata=metadata if isinstance(metadata, dict) else {},
-                analysis={'status': 'pending'},
-                has_violations=False,
-                stored_reason='monitoring'
-            )
-            print(f"[SNAPSHOT] Saved snapshot id={snapshot_obj.id}")
-        except Exception as e:
-            print(f"[SNAPSHOT] DB SAVE FAILED: {e}\n{traceback.format_exc()}")
-            return Response({'error': f'Database save failed: {str(e)}'}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
-
-        # 5. Perform AI Analysis (non-blocking — if it fails, the snapshot is already saved)
-        analysis = {'status': 'no_analyzer', 'success': False}
-        has_violations = False
-        try:
-            from .ai_proctoring import mediapipe_proctoring as proctoring_analyzer
-            analysis = proctoring_analyzer.analyze_snapshot(image_data)
-            print(f"[SNAPSHOT] Analysis result: success={analysis.get('success')}, violations={analysis.get('violations', [])}")
-
-            if analysis.get('success'):
-                has_violations = len(analysis.get('violations', [])) > 0
-                snapshot_obj.analysis = analysis
-                snapshot_obj.has_violations = has_violations
-                snapshot_obj.stored_reason = 'violation_detected' if has_violations else 'monitoring'
-                snapshot_obj.save(update_fields=['analysis', 'has_violations', 'stored_reason'])
-        except Exception as e:
-            print(f"[SNAPSHOT] Analysis error (snapshot already saved): {e}")
-            snapshot_obj.analysis = {'status': 'analysis_error', 'error': str(e)}
-            snapshot_obj.save(update_fields=['analysis'])
-
-        # 6. Log hard violations to ExamViolation table & update counter
-        if has_violations:
-            SOFT_TYPES = ['audio_noise', 'audio_voice_detected']
-            for v_data in analysis.get('violations', []):
-                vtype = v_data.get('type', 'unknown')
-                ExamViolation.objects.create(
-                    attempt=attempt,
-                    violation_type=vtype,
-                    metadata={'confidence': v_data.get('confidence'), 'message': v_data.get('message')}
-                )
-                if vtype not in SOFT_TYPES:
-                    attempt.violations_count += 1
-                    attempt.save(update_fields=['violations_count'])
-                    print(f"[SNAPSHOT] Hard violation logged: {vtype}, total={attempt.violations_count}")
-
-        # 7. Legacy backup reference
-        try:
-            proctoring, _ = ExamProctoring.objects.get_or_create(attempt=attempt)
-            if proctoring.snapshots is None:
-                proctoring.snapshots = []
-            proctoring.snapshots.append({
-                'id': snapshot_obj.id,
-                'timestamp': timestamp_dt.isoformat(),
-                'has_violations': has_violations,
-                'source': 'file_storage'
-            })
-            proctoring.save()
-        except Exception as e:
-            print(f"[SNAPSHOT] Legacy backup error (non-fatal): {e}")
-
-        return Response({
-            'status': 'success',
-            'id': snapshot_obj.id,
-            'violations_count': attempt.violations_count,
-            'analysis_completed': analysis.get('success', False),
-            'has_violations': has_violations,
-        }, status=status.HTTP_201_CREATED)
-
-    except Exception as e:
-        print(f"[SNAPSHOT] UNHANDLED ERROR: {e}\n{traceback.format_exc()}")
-        return Response({'error': str(e)}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
-
+def record_incident(request, attempt):
+    serializer = ProctoringIncidentSerializer(data=request.data)
+    serializer.is_valid(raise_exception=True)
+    incident = serializer.validated_data
+    event_type = incident['event_type']
+    entry = append_proctoring_incident(
+        attempt, event_type, incident['severity'], incident.get('timestamp'), incident['details'],
+    )
+    if event_type in FOCUS_EVENTS or event_type in ('copy_paste', 'right_click', 'fullscreen_exit'):
+        details = incident['details'] if isinstance(incident['details'], dict) else {}
+        return record_client_violation(attempt, event_type, request.data, {
+            **details, 'source': 'client_incident', 'incident': entry,
+        })
+    return None, False
 
 
 @api_view(['POST'])
 @permission_classes([permissions.IsAuthenticated])
-def log_proctoring_incident(request, attempt_id):
-    """Persist client-side proctoring incidents (tab switch, camera errors, etc.)."""
-    try:
-        attempt = ExamAttempt.objects.get(id=attempt_id, student=request.user)
-    except ExamAttempt.DoesNotExist:
-        return Response({'error': 'Exam attempt not found'}, status=status.HTTP_404_NOT_FOUND)
-
-    if attempt.status in ['submitted', 'completed', 'disqualified']:
-        return Response({'error': 'Exam attempt already finished'}, status=status.HTTP_400_BAD_REQUEST)
-
-    serializer = ProctoringIncidentSerializer(data=request.data)
-    serializer.is_valid(raise_exception=True)
-
-    incident = serializer.validated_data
-    timestamp = incident.get('timestamp') or timezone.now()
-
-    proctoring, _ = ExamProctoring.objects.get_or_create(attempt=attempt)
-    entry = {
-        'event_type': incident['event_type'],
-        'severity': incident.get('severity', 'info'),
-        'timestamp': timestamp.isoformat(),
-        'details': incident.get('details', {})
-    }
-
-    incidents = list(proctoring.incidents or [])
-    incidents.append(entry)
-    proctoring.incidents = incidents[-200:]  # keep recent incidents
-    proctoring.save(update_fields=['incidents'])
-
-    violation_map = {
-        'tab_hidden': 'tab_switch',
-        'window_blur': 'window_blur',
-        'camera_error': 'no_face',
-        'camera_denied': 'no_face',
-        'snapshot_failed': 'no_face'
-    }
-
-    violation_created = False
-    mapped_violation = violation_map.get(incident['event_type'])
-
-    if mapped_violation and incident.get('severity') in ['medium', 'high']:
-        ExamViolation.objects.create(
-            attempt=attempt,
-            violation_type=mapped_violation,
-            metadata={
-                'source': 'client_incident',
-                'incident': entry
-            }
-        )
-        attempt.violations_count += 1
-        attempt.save(update_fields=['violations_count'])
-        proctoring.total_violations = attempt.violations_count
-        proctoring.save(update_fields=['total_violations'])
-        violation_created = True
-
+@with_active_proctoring_attempt
+def log_proctoring_incident(request, attempt):
+    violation, disqualified = record_incident(request, attempt)
     return Response({
         'incident_logged': True,
-        'violation_created': violation_created,
+        'violation_created': bool(violation),
         'violation_count': attempt.violations_count,
-        'auto_disqualified': False
-    }, status=status.HTTP_200_OK)
+        'auto_disqualified': disqualified,
+    })
+
+
+@api_view(['POST'])
+@permission_classes([permissions.IsAuthenticated])
+@with_active_proctoring_attempt
+def record_legacy_proctoring_event(request, attempt):
+    violation, disqualified = record_incident(request, attempt)
+    return Response({
+        'success': True,
+        'event_recorded': True,
+        'violations_detected': int(bool(violation)),
+        'violations': [ExamViolationSerializer(violation).data] if violation else [],
+        'auto_disqualified': disqualified,
+    })
 
 
 @api_view(['POST'])
 @permission_classes([permissions.IsAuthenticated])
 @throttle_classes([PublicAccessAnonRateThrottle]) # Reuse throttle for large uploads
 def upload_proctoring_clip(request):
-    """Save a video clip of an exam session for proctoring review."""
+    """Save a video/audio clip of an exam session for proctoring review."""
+    attempt_id = request.data.get('attempt_id')
+    video_file = request.FILES.get('video_clip')
+
+    if not attempt_id or not video_file:
+        return Response({'error': 'Missing attempt_id or video_clip'}, status=status.HTTP_400_BAD_REQUEST)
+
     try:
-        attempt_id = request.data.get('attempt_id')
-        video_file = request.FILES.get('video_clip')
-        
-        if not attempt_id or not video_file:
-            return Response({'error': 'Missing attempt_id or video_clip'}, status=status.HTTP_400_BAD_REQUEST)
-            
-        attempt = ExamAttempt.objects.get(id=attempt_id)
-        
-        # Verify student or admin access
-        if attempt.student != request.user and not request.user.is_staff:
-            return Response({'error': 'Access denied'}, status=status.HTTP_403_FORBIDDEN)
-            
+        attempt = ExamAttempt.objects.select_related('exam', 'student').get(id=attempt_id)
+    except (ExamAttempt.DoesNotExist, ValueError, TypeError):
+        return Response({'error': 'Exam attempt not found'}, status=status.HTTP_404_NOT_FOUND)
+
+    # Verify student or admin access
+    if attempt.student != request.user and not request.user.is_staff:
+        return Response({'error': 'Access denied'}, status=status.HTTP_403_FORBIDDEN)
+
+    is_student = attempt.student == request.user and not request.user.is_staff
+    if is_student:
+        if not attempt.exam.enable_webcam_proctoring:
+            return Response({'error': 'Webcam proctoring is disabled'}, status=status.HTTP_400_BAD_REQUEST)
+        if attempt.status != 'in_progress':
+            return Response({'error': 'Attempt is not in progress'}, status=status.HTTP_400_BAD_REQUEST)
+
+    if getattr(video_file, 'size', 0) <= 0:
+        return Response({'error': 'Uploaded clip is empty'}, status=status.HTTP_400_BAD_REQUEST)
+
+    content_type = (getattr(video_file, 'content_type', '') or '').lower()
+    allowed_exts = ('.webm', '.mp4', '.ogg', '.wav', '.mp3', '.m4a')
+    file_name = (getattr(video_file, 'name', '') or '').lower()
+    if content_type and not (content_type.startswith('video/') or content_type.startswith('audio/')):
+        return Response({'error': 'Unsupported media type'}, status=status.HTTP_400_BAD_REQUEST)
+    if not content_type and not file_name.endswith(allowed_exts):
+        return Response({'error': 'Unsupported media file extension'}, status=status.HTTP_400_BAD_REQUEST)
+
+    try:
+        duration_seconds = int(request.data.get('duration_seconds', 60))
+        if duration_seconds <= 0:
+            duration_seconds = 60
+    except (ValueError, TypeError):
+        duration_seconds = 60
+
+    try:
         clip = ProctoringVideoClip.objects.create(
             attempt=attempt,
             video_file=video_file,
-            duration_seconds=60, # Assumed 60s from frontend logic
-            metadata={'source': 'auto_recorder'}
+            duration_seconds=duration_seconds,
+            metadata={
+                'source': 'auto_recorder',
+                'content_type': content_type or 'unknown',
+                'has_audio': str(request.data.get('has_audio', '')).lower() in ('1', 'true', 'yes'),
+            },
         )
-        
         return Response({
             'status': 'success',
-            'clip_id': clip.id
+            'clip_id': clip.id,
         }, status=status.HTTP_201_CREATED)
-        
     except Exception as e:
+        logger.exception('Failed to store proctoring clip for attempt %s', attempt_id)
         return Response({'error': str(e)}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
 
 
@@ -1771,7 +1840,8 @@ def student_dashboard_data(request):
             'scheduled_exams': [],
             'ongoing_exams': [],
             'completed_exams': [],
-            'disqualified_exams': []
+            'disqualified_exams': [],
+            'expired_exams': []
         })
     
     # Get student's active batch IDs for batch-specific filtering
@@ -1804,15 +1874,18 @@ def student_dashboard_data(request):
         
     visibility_q |= Q(allowed_users=user)
     
-    # Filter available exams (within time window, not submitted yet)
+    # Filter available exams (within time window; attempt limit enforced below via max_attempts)
     available_exams = base_exam_query.filter(
         visibility_q,
         start_date__lte=now,
         end_date__gte=now
-    ).exclude(
-        attempts__student=user,
-        attempts__status__in=['submitted', 'auto_submitted', 'disqualified']
     ).distinct()
+
+    # Filter expired exams (past end_date)
+    expired_exams = base_exam_query.filter(
+        visibility_q,
+        end_date__lt=now
+    ).distinct().order_by('-end_date')
     
     # Filter scheduled exams (future exams)
     scheduled_exams = base_exam_query.filter(
@@ -1967,6 +2040,29 @@ def student_dashboard_data(request):
             'results_available_at': attempt.exam.end_date if hide_results else None
         })
     
+    # Format expired exams (student did not exhaust max_attempts before end_date)
+    expired_exams_data = []
+    for exam in expired_exams:
+        used_attempts = ExamAttempt.objects.filter(
+            student=user, exam=exam
+        ).count()
+        if used_attempts < exam.max_attempts:
+            expired_exams_data.append({
+                'id': exam.id,
+                'title': exam.title,
+                'description': exam.description,
+                'start_date': exam.start_date,
+                'end_date': exam.end_date,
+                'duration_minutes': exam.duration_minutes,
+                'total_marks': exam.total_marks,
+                'total_questions': exam.total_questions,
+                'max_attempts': exam.max_attempts,
+                'used_attempts': used_attempts,
+                'can_start': False,
+                'status': 'expired',
+                'exam_mode': exam.exam_mode,
+            })
+
     return Response({
         'stats': {
             'total_exams_attempted': total_attempts,
@@ -1985,7 +2081,8 @@ def student_dashboard_data(request):
         'scheduled_exams': scheduled_exams_data,
         'ongoing_exams': ongoing_exams_data,
         'completed_exams': completed_exams_data,
-        'disqualified_exams': disqualified_exams_data
+        'disqualified_exams': disqualified_exams_data,
+        'expired_exams': expired_exams_data,
     })
 
 
@@ -3327,6 +3424,22 @@ def admin_dashboard_data(request):
             'traceback': traceback.format_exc() if settings.DEBUG else None
         }, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
 
+def public_security_settings(exam):
+    webcam_on = bool(exam.enable_webcam_proctoring)
+    fullscreen_on = bool(exam.require_fullscreen)
+    return {
+        'require_fullscreen': fullscreen_on,
+        'disable_copy_paste': exam.disable_copy_paste,
+        'disable_right_click': exam.disable_right_click,
+        'allow_tab_switching': exam.allow_tab_switching,
+        'enable_webcam_proctoring': webcam_on,
+        'proctoring_snapshot_interval': exam.proctoring_snapshot_interval,
+        'camera_required': webcam_on,
+        'microphone_required': webcam_on,
+        'fullscreen_required': fullscreen_on,
+    }
+
+
 @api_view(['GET'])
 @permission_classes([permissions.AllowAny])
 @throttle_classes([PublicAccessAnonRateThrottle])
@@ -3376,6 +3489,7 @@ def public_exam_details(request, token):
         'start_date': exam.start_date,
         'end_date': exam.end_date,
         'duration_minutes': exam.duration_minutes,
+        **public_security_settings(exam),
         'total_questions': exam.total_questions,
         'total_marks': exam.total_marks,
         'max_attempts': exam.max_attempts,
@@ -3571,6 +3685,7 @@ def public_exam_access(request):
             'id': exam.id,
             'title': exam.title,
             'duration_minutes': exam.duration_minutes,
+            **public_security_settings(exam),
             'total_questions': exam.total_questions,
             'total_marks': exam.total_marks
         },
@@ -3617,7 +3732,11 @@ def public_exam_link_details(request, exam_id):
             update_fields.append('public_allowed_ip_ranges')
 
         if allow_multiple_devices is not None:
-            exam.public_allow_multiple_devices = bool(allow_multiple_devices)
+            if isinstance(allow_multiple_devices, str):
+                parsed_multi = allow_multiple_devices.strip().lower() in ('1', 'true', 'yes', 'on')
+            else:
+                parsed_multi = bool(allow_multiple_devices)
+            exam.public_allow_multiple_devices = parsed_multi
             update_fields.append('public_allow_multiple_devices')
 
         if update_fields:
@@ -3638,7 +3757,7 @@ def public_exam_link_details(request, exam_id):
 
     return Response({
         'token': str(exam.public_access_token),
-        'share_url': f"{settings.FRONTEND_URL}/public-exam/{exam.public_access_token}",
+        'share_url': build_public_exam_share_url(exam),
         'expires_at': exam.public_token_expires_at,
         'allowed_ips': exam.public_allowed_ip_ranges,
         'allow_multiple_devices': exam.public_allow_multiple_devices,

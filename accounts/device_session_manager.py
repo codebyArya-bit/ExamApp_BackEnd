@@ -98,8 +98,9 @@ class DeviceSessionManager:
         # Calculate expiration time
         expires_at = timezone.now() + timedelta(hours=cls.SESSION_EXPIRATION_HOURS)
         
-        # Check if session already exists for this fingerprint
+        # Check if session already exists for this user + fingerprint
         existing_session = DeviceSession.objects.filter(
+            user=user,
             device_fingerprint=device_fingerprint
         ).first()
         

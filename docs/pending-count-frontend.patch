@@ -1,0 +1,84 @@
+--- a/src/react-app/pages/TeacherEvaluationDashboard.tsx
++++ b/src/react-app/pages/TeacherEvaluationDashboard.tsx
+@@ -142,6 +142,16 @@
+       { clearDataOnFetch: true },
+     );
+   const [completedRefresh, setCompletedRefresh] = useState(0);
++  const { data: awaitingReplySummary, refetch: refetchAwaitingReply } = useApi<{ count: number }>(
++    '/evaluation/review-attempts/?awaiting_reply=true&count_only=true',
++  );
++  const pendingTaskCount = progress || awaitingReplySummary
++    ? (progress?.pending_evaluation ?? 0) + (awaitingReplySummary?.count ?? 0)
++    : undefined;
++
++  useEffect(() => {
++    void refetchAwaitingReply();
++  }, [activeTab, refetchAwaitingReply]);
+ 
+   const refreshData = useCallback(async () => {
+     if (!effectiveExamId) return;
+@@ -332,7 +342,7 @@
+             {[
+               { id: 'overview', label: 'Overview', icon: BarChart3 },
+               { id: 'recent', label: 'Recent Tests', icon: Eye },
+-              { id: 'pending', label: 'Pending', icon: Clock, count: progress?.pending_evaluation },
++              { id: 'pending', label: 'Pending', icon: Clock, count: pendingTaskCount },
+               { id: 'completed', label: 'Completed', icon: CheckCircle, count: completedSummaryError ? undefined : completedSummary?.counts?.all },
+               { id: 'ai-subjective', label: 'AI Subjective', icon: Brain },
+               { id: 'settings', label: 'Settings', icon: Settings }
+@@ -360,7 +370,7 @@
+ 
+       {/* Content */}
+       <div className="w-full px-2 sm:px-4 lg:px-6 py-6">
+-        {activeTab === 'recent' && <RecentReviewAttempts />}
++        {activeTab === 'recent' && <RecentReviewAttempts onQueueChanged={refetchAwaitingReply} />}
+ 
+         {activeTab === 'overview' && (
+           <div className="space-y-6">
+@@ -468,7 +478,7 @@
+ 
+         {activeTab === 'pending' && (
+           <div className="space-y-6">
+-            <RecentReviewAttempts awaitingReply />
++            <RecentReviewAttempts awaitingReply onQueueChanged={refetchAwaitingReply} />
+             <section className="space-y-4" aria-label="Needs Grading">
+               <h2 className="text-lg font-semibold text-slate-900">Needs Grading</h2>
+             {/* Filters */}
+--- a/src/react-app/components/teacher/RecentReviewAttempts.tsx
++++ b/src/react-app/components/teacher/RecentReviewAttempts.tsx
+@@ -74,9 +74,16 @@
+   );
+ }
+ 
+-export default function RecentReviewAttempts({ awaitingReply = false }: { awaitingReply?: boolean }) {
++export default function RecentReviewAttempts({ awaitingReply = false, onQueueChanged }: {
++  awaitingReply?: boolean;
++  onQueueChanged?: () => void;
++}) {
+   const endpoint = awaitingReply ? '/evaluation/review-attempts/?awaiting_reply=true' : '/evaluation/review-attempts/';
+   const { data, loading, error, refetch } = useApi<{ attempts: ReviewAttempt[] }>(endpoint);
++  const refreshQueue = () => {
++    void refetch();
++    onQueueChanged?.();
++  };
+   const [selectedId, setSelectedId] = useState<number | null>(null);
+   const attempts = data?.attempts ?? [];
+   const selected = attempts.find((attempt) => attempt.attempt_id === selectedId);
+@@ -85,7 +92,7 @@
+     <section className="space-y-4 p-4 sm:p-6">
+       <div className="flex items-center justify-between gap-3">
+         <h2 className="text-lg font-semibold text-slate-900">{awaitingReply ? 'Awaiting Reply' : 'Recent submitted tests'}</h2>
+-        <button type="button" onClick={refetch} disabled={loading} className="rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm font-medium">Refresh</button>
++        <button type="button" onClick={refreshQueue} disabled={loading} className="rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm font-medium">Refresh</button>
+       </div>
+       {loading && <p role="status">Loading attempts…</p>}
+       {error && <p role="alert" className="text-red-700">{error}</p>}
+@@ -113,7 +120,7 @@
+         </ul>
+       )}
+       {!error && selected && (
+-        <AttemptQuestions key={selected.attempt_id} attempt={selected} awaitingReply={awaitingReply} onSaved={refetch} />
++        <AttemptQuestions key={selected.attempt_id} attempt={selected} awaitingReply={awaitingReply} onSaved={refreshQueue} />
+       )}
+     </section>
+   );

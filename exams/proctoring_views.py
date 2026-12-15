@@ -44,35 +44,6 @@ def analyze_exam_session(request, attempt_id):
         return Response({'error': f'Failed to analyze session: {str(e)}'}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
 
 
-@api_view(['POST'])
-@permission_classes([permissions.IsAuthenticated])
-def detect_real_time_violations(request, attempt_id):
-    """Detect real-time violations during exam"""
-    try:
-        attempt = ExamAttempt.objects.get(id=attempt_id)
-        user = request.user
-        
-        # Check permissions
-        if user.role in ['student', 'STUDENT'] and attempt.student != user:
-            return Response({'error': 'Permission denied'}, status=status.HTTP_403_FORBIDDEN)
-        
-        # Get event data from request
-        event_data = request.data
-        
-        # Run real-time detection
-        detection = ai_proctoring.detect_real_time_violations(attempt_id, event_data)
-        
-        if 'error' in detection:
-            return Response({'error': detection['error']}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
-        
-        return Response(detection)
-        
-    except ExamAttempt.DoesNotExist:
-        return Response({'error': 'Exam attempt not found'}, status=status.HTTP_404_NOT_FOUND)
-    except Exception as e:
-        return Response({'error': f'Failed to detect violations: {str(e)}'}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
-
-
 @api_view(['GET'])
 @permission_classes([permissions.IsAuthenticated])
 def get_proctoring_dashboard(request, exam_id):
@@ -114,21 +85,22 @@ def get_violations(request, exam_id):
         # Get violations
         violations = ExamViolation.objects.filter(
             attempt__exam=exam
-        ).select_related('attempt', 'attempt__student').order_by('-detected_at')
+        ).select_related('attempt', 'attempt__student').order_by('-timestamp')
         
         violation_data = []
         for violation in violations:
+            metadata = violation.metadata if isinstance(violation.metadata, dict) else {}
             violation_data.append({
                 'id': violation.id,
                 'attempt_id': violation.attempt.id,
                 'student_id': violation.attempt.student.id,
                 'student_name': violation.attempt.student.get_full_name() or violation.attempt.student.email,
                 'violation_type': violation.violation_type,
-                'description': violation.description,
-                'severity': violation.severity,
-                'confidence': violation.confidence,
-                'details': json.loads(violation.details) if violation.details else {},
-                'detected_at': violation.detected_at.isoformat()
+                'description': violation.get_violation_type_display(),
+                'severity': metadata.get('severity', 'medium'),
+                'confidence': metadata.get('confidence'),
+                'details': metadata,
+                'detected_at': violation.timestamp.isoformat()
             })
         
         return Response({
@@ -295,7 +267,7 @@ def get_proctoring_statistics(request, exam_id):
         
         # Time-based statistics
         now = timezone.now()
-        recent_violations = violations.filter(detected_at__gte=now - timedelta(days=7)).count()
+        recent_violations = violations.filter(timestamp__gte=now - timedelta(days=7)).count()
         
         statistics = {
             'total_attempts': total_attempts,
@@ -331,95 +303,15 @@ def get_proctoring_statistics(request, exam_id):
         return Response({'error': f'Failed to get proctoring statistics: {str(e)}'}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
 
 
-@api_view(['POST'])
-@permission_classes([permissions.IsAuthenticated])
-def record_proctoring_event(request, attempt_id):
-    """Record a proctoring event during exam"""
-    try:
-        attempt = ExamAttempt.objects.get(id=attempt_id)
-        user = request.user
-        
-        # Check permissions
-        if user.role in ['student', 'STUDENT'] and attempt.student != user:
-            return Response({'error': 'Permission denied'}, status=status.HTTP_403_FORBIDDEN)
-        
-        # Get or create proctoring record
-        proctoring, created = ExamProctoring.objects.get_or_create(attempt=attempt)
-        
-        # Get event data
-        event_data = request.data
-        event_type = event_data.get('event_type')
-        
-        # Update proctoring record based on event type
-        if event_type == 'mouse_movement':
-            mouse_movements = json.loads(proctoring.mouse_movements or '[]')
-            mouse_movements.append(event_data)
-            proctoring.mouse_movements = json.dumps(mouse_movements)
-        
-        elif event_type == 'keyboard_event':
-            keyboard_events = json.loads(proctoring.keyboard_events or '[]')
-            keyboard_events.append(event_data)
-            proctoring.keyboard_events = json.dumps(keyboard_events)
-        
-        elif event_type == 'tab_switch':
-            tab_switches = json.loads(proctoring.tab_switches or '[]')
-            tab_switches.append(event_data)
-            proctoring.tab_switches = json.dumps(tab_switches)
-        
-        elif event_type == 'copy_paste':
-            copy_paste_events = json.loads(proctoring.copy_paste_events or '[]')
-            copy_paste_events.append(event_data)
-            proctoring.copy_paste_events = json.dumps(copy_paste_events)
-        
-        elif event_type == 'device_info':
-            proctoring.device_info = json.dumps(event_data)
-        
-        elif event_type == 'browser_info':
-            proctoring.browser_info = json.dumps(event_data)
-        
-        elif event_type == 'screen_resolution':
-            proctoring.screen_resolution = event_data.get('resolution')
-        
-        elif event_type == 'timezone':
-            proctoring.timezone = event_data.get('timezone')
-        
-        elif event_type == 'ip_address':
-            proctoring.ip_address = event_data.get('ip_address')
-        
-        elif event_type == 'user_agent':
-            proctoring.user_agent = event_data.get('user_agent')
-        
-        proctoring.save()
-        
-        # Run real-time violation detection
-        detection = ai_proctoring.detect_real_time_violations(attempt_id, event_data)
-        
-        return Response({
-            'success': True,
-            'event_recorded': True,
-            'violations_detected': detection.get('violations_detected', 0),
-            'violations': detection.get('violations', [])
-        })
-        
-    except ExamAttempt.DoesNotExist:
-        return Response({'error': 'Exam attempt not found'}, status=status.HTTP_404_NOT_FOUND)
-    except Exception as e:
-        return Response({'error': f'Failed to record proctoring event: {str(e)}'}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
-
-
 @api_view(['GET'])
 @permission_classes([permissions.IsAuthenticated])
 def get_unified_violations(request, attempt_id):
     """Get all security violations and proctoring evidence for an attempt"""
     try:
-        attempt = ExamAttempt.objects.get(id=attempt_id)
-        user = request.user
-        
-        # Check permissions
-        if user.role in ['student', 'STUDENT'] and attempt.student != user:
-            # Check if student is allowed to manage exams (can_manage_exams is usually for admins)
-            return Response({'error': 'Permission denied'}, status=status.HTTP_403_FORBIDDEN)
-            
+        from .result_helpers import scope_result_attempts
+
+        attempt = scope_result_attempts(ExamAttempt.objects.all(), request.user).get(pk=attempt_id)
+
         # Get all violation entries
         violations = ExamViolation.objects.filter(attempt=attempt).order_by('-timestamp')
         

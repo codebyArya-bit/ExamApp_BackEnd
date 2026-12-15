@@ -4,6 +4,7 @@ Django settings for exam_flow_backend project.
 
 import os
 from pathlib import Path
+from config import get_config
 from config import SECRET_KEY, DEBUG, DATABASE_URL, ALLOWED_HOSTS, CORS_ALLOWED_ORIGINS, GEMINI_API_KEY as CONFIG_GEMINI_API_KEY, GEMINI_MODEL as CONFIG_GEMINI_MODEL, GEMINI_TEMPERATURE as CONFIG_GEMINI_TEMPERATURE, GEMINI_TOP_P as CONFIG_GEMINI_TOP_P, GEMINI_MAX_TOKENS as CONFIG_GEMINI_MAX_TOKENS, MATHPIX_APP_ID as CONFIG_MATHPIX_APP_ID, MATHPIX_APP_KEY as CONFIG_MATHPIX_APP_KEY, EMAIL_HOST as CONFIG_EMAIL_HOST, EMAIL_PORT as CONFIG_EMAIL_PORT, EMAIL_USE_TLS as CONFIG_EMAIL_USE_TLS, EMAIL_HOST_USER as CONFIG_EMAIL_HOST_USER, EMAIL_HOST_PASSWORD as CONFIG_EMAIL_HOST_PASSWORD, DEFAULT_FROM_EMAIL as CONFIG_DEFAULT_FROM_EMAIL, AZURE_OPENAI_API_KEY as CONFIG_AZURE_OPENAI_API_KEY, AZURE_OPENAI_ENDPOINT as CONFIG_AZURE_OPENAI_ENDPOINT, AZURE_OPENAI_VERSION as CONFIG_AZURE_OPENAI_VERSION, AZURE_OPENAI_MODEL_NAME as CONFIG_AZURE_OPENAI_MODEL_NAME, REDIS_PASSWORD as CONFIG_REDIS_PASSWORD, MAILGUN_API_KEY as CONFIG_MAILGUN_API_KEY, MAILGUN_DOMAIN as CONFIG_MAILGUN_DOMAIN, GOOGLE_CLIENT_ID as CONFIG_GOOGLE_CLIENT_ID
 
 # Build paths inside the project like this: BASE_DIR / 'subdir'.
@@ -251,13 +252,13 @@ REST_FRAMEWORK = {
         'rest_framework.throttling.ScopedRateThrottle',
     ],
     'DEFAULT_THROTTLE_RATES': {
-        # Generic baselines (intentionally generous; tighten per-route via ScopedRateThrottle below)
-        'anon': '120/minute',
-        'user': '1000/minute',
+        # Generic baselines (increased for high-concurrency exam load)
+        'anon': '10000/minute',
+        'user': '10000/minute',
         # Per-route scopes (apply via `throttle_scope = '<name>'` on views)
-        'login': '10/minute',
+        'login': '10000/minute',
         'password_reset': '5/minute',
-        'public_access': '60/minute',
+        'public_access': '10000/minute',
         'bulk_extract': '20/hour',
     },
 }
@@ -377,7 +378,10 @@ MAILGUN_API_KEY = CONFIG_MAILGUN_API_KEY or os.getenv('MAILGUN_API_KEY', '')
 MAILGUN_DOMAIN = CONFIG_MAILGUN_DOMAIN or os.getenv('MAILGUN_DOMAIN', 'sandbox5cb8f0e439cc4e82a4021d2dd56925d8.mailgun.org')
 
 # Frontend URL for email links
-FRONTEND_URL = 'http://localhost:5173'
+FRONTEND_URL = get_config(
+    'FRONTEND_URL',
+    default='http://localhost:5173' if DEBUG else f'https://{ROOT_DOMAIN}',
+)
 
 # JWT settings (if using JWT)
 from datetime import timedelta

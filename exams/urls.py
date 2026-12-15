@@ -116,13 +116,13 @@ urlpatterns = [
     
     # AI Proctoring
     path('attempts/<int:attempt_id>/analyze/', proctoring_views.analyze_exam_session, name='analyze-exam-session'),
-    path('attempts/<int:attempt_id>/detect-violations/', proctoring_views.detect_real_time_violations, name='detect-real-time-violations'),
+    path('attempts/<int:attempt_id>/detect-violations/', views.record_legacy_proctoring_event, name='detect-real-time-violations'),
     path('exams/<int:exam_id>/proctoring-dashboard/', proctoring_views.get_proctoring_dashboard, name='proctoring-dashboard'),
     path('exams/<int:exam_id>/violations/', proctoring_views.get_violations, name='get-violations'),
     path('students/<int:student_id>/proctoring-history/', proctoring_views.get_student_proctoring_history, name='student-proctoring-history'),
     path('exams/<int:exam_id>/proctoring-settings/', proctoring_views.update_proctoring_settings, name='update-proctoring-settings'),
     path('exams/<int:exam_id>/proctoring-statistics/', proctoring_views.get_proctoring_statistics, name='proctoring-statistics'),
-    path('attempts/<int:attempt_id>/proctoring-event/', proctoring_views.record_proctoring_event, name='record-proctoring-event'),
+    path('attempts/<int:attempt_id>/proctoring-event/', views.record_legacy_proctoring_event, name='record-proctoring-event'),
     
     # Geolocation
     path('capture-location/', views.capture_location, name='capture-location'),

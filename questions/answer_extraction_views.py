@@ -2,6 +2,7 @@
 
 import logging
 import os
+import re
 import uuid as uuid_lib
 
 from django.conf import settings
@@ -30,32 +31,41 @@ def _user_owns_exam(user, exam: Exam) -> bool:
 
 
 def _resolve_option_text(question, answer_value: str) -> str:
-    """Resolve option letter(s) like 'A' or 'A, C' to option text from question.options."""
+    """Resolve option letter(s) like 'A', 'A, C', or stored 'optA|optC' to display text."""
     if not question or not answer_value:
         return ''
     options = getattr(question, 'options', None)
     if not isinstance(options, list) or not options:
         return ''
-    labels = [part.strip().upper() for part in str(answer_value).split(',') if part.strip()]
-    if not labels:
+    parts = [part.strip() for part in re.split(r'[,|]+', str(answer_value)) if part.strip()]
+    if not parts:
         return ''
+    option_texts = [
+        str(opt.get('text', opt.get('label', '')) if isinstance(opt, dict) else opt).strip()
+        for opt in options
+    ]
     resolved = []
-    for label in labels:
-        if len(label) == 1 and 'A' <= label <= 'H':
-            idx = ord(label) - ord('A')
-            if 0 <= idx < len(options):
-                opt = options[idx]
-                text = opt.get('text', opt.get('label', '')) if isinstance(opt, dict) else str(opt)
-                if text:
-                    resolved.append(str(text))
+    for part in parts:
+        upper = part.upper()
+        if len(upper) == 1 and 'A' <= upper <= 'H':
+            idx = ord(upper) - ord('A')
+            if 0 <= idx < len(option_texts) and option_texts[idx]:
+                resolved.append(option_texts[idx])
+        elif part in option_texts:
+            resolved.append(part)
     return ', '.join(resolved)
 
 
-def _serialize_row(row: ExtractedAnswer) -> dict:
+def _serialize_row(row: ExtractedAnswer, section_names: dict = None) -> dict:
     matched_q = getattr(row, 'matched_question', None)
+    section_id = getattr(matched_q, 'pattern_section_id', None) if matched_q else None
+    section_name = (section_names or {}).get(section_id, '') if section_id else ''
     return {
         'id': row.id,
         'question_number': row.question_number,
+        'matched_question_number': getattr(matched_q, 'question_number', None) if matched_q else None,
+        'section_id': section_id,
+        'section_name': section_name,
         'subject': row.subject,
         'extracted_answer': row.extracted_answer,
         'extracted_answer_text': _resolve_option_text(matched_q, row.extracted_answer),
@@ -169,7 +179,18 @@ def get_answer_key_preview(request, job_id):
     if not _user_owns_exam(request.user, job.exam):
         return Response({'error': 'Forbidden'}, status=status.HTTP_403_FORBIDDEN)
 
-    rows = list(job.extracted_answers.all())
+    rows = list(job.extracted_answers.select_related('matched_question').all())
+    section_ids = {
+        r.matched_question.pattern_section_id
+        for r in rows
+        if r.matched_question and r.matched_question.pattern_section_id
+    }
+    section_names = {}
+    if section_ids:
+        from patterns.models import PatternSection
+        section_names = dict(
+            PatternSection.objects.filter(id__in=section_ids).values_list('id', 'name')
+        )
     matched_count = sum(1 for r in rows if r.match_status == 'matched')
     flagged_count = sum(1 for r in rows if r.review_flags)
 
@@ -182,7 +203,7 @@ def get_answer_key_preview(request, job_id):
             'unmatched': len(rows) - matched_count,
             'flagged': flagged_count,
         },
-        'rows': [_serialize_row(r) for r in rows],
+        'rows': [_serialize_row(r, section_names=section_names) for r in rows],
     })
 
 
@@ -266,8 +287,13 @@ def apply_answer_key(request, job_id):
 
             try:
                 with transaction.atomic(using=db_alias):
+                    q_update_fields = ['correct_answer', 'updated_at']
+                    multi_parts = [p.strip() for p in re.split(r'[,|]+', str(row.extracted_answer or '')) if p.strip()]
+                    if question.question_type == 'single_mcq' and len(multi_parts) > 1:
+                        question.question_type = 'multiple_mcq'
+                        q_update_fields.append('question_type')
                     question.correct_answer = row.extracted_answer
-                    question.save(using=db_alias, update_fields=['correct_answer', 'updated_at'])
+                    question.save(using=db_alias, update_fields=q_update_fields)
                     row.is_applied = True
                     row.apply_error = ''
                     row.save(using=db_alias, update_fields=['is_applied', 'apply_error', 'updated_at'])

@@ -162,7 +162,15 @@ class EvaluationService:
                 except:
                     pass
             
-            # Process each question
+            # Process each question in bulk to avoid N+1 queries under concurrent submissions
+            db_alias = self.attempt._state.db
+            existing_evals = {
+                qe.question_id: qe
+                for qe in QuestionEvaluation.objects.using(db_alias).filter(attempt=self.attempt)
+            }
+            to_create = []
+            to_update = []
+
             evaluation_results = []
             auto_evaluated_count = 0
             ai_evaluated_count = 0
@@ -199,30 +207,28 @@ class EvaluationService:
                 else:
                     student_answer = ''
                 
-                # Create question evaluation record
-                q_eval, created = QuestionEvaluation.objects.get_or_create(
-                    attempt=self.attempt,
-                    question=question,
-                    defaults={
-                        'question_number': question_number,
-                        'student_answer': student_answer,
-                        'is_answered': bool(student_answer.strip()),
-                        'max_marks': Decimal(str(config['marks'])),
-                    }
-                )
-                
-                if not created:
+                q_eval = existing_evals.get(question.id)
+                is_new = q_eval is None
+                if is_new:
+                    q_eval = QuestionEvaluation(
+                        attempt=self.attempt,
+                        question=question,
+                        question_number=question_number,
+                        student_answer=student_answer,
+                        is_answered=bool(student_answer.strip()),
+                        max_marks=Decimal(str(config['marks'])),
+                    )
+                else:
                     q_eval.student_answer = student_answer
                     q_eval.is_answered = bool(student_answer.strip())
                     q_eval.max_marks = Decimal(str(config['marks']))
-                    q_eval.save()
                 
                 # Determine evaluation type and process
                 eval_type = self._determine_evaluation_type(question)
                 q_eval.evaluation_type = eval_type
                 
                 if eval_type == 'auto':
-                    result = self._auto_evaluate_question(q_eval, question, student_answer, config)
+                    result = self._auto_evaluate_question(q_eval, question, student_answer, config, save=False)
                     auto_evaluated_count += 1
                 elif eval_type == 'manual':
                     q_eval.evaluation_status = 'pending'
@@ -238,8 +244,23 @@ class EvaluationService:
                         ai_evaluation_required.append(q_eval)
                         evaluation_results.append(None)
                 
-                q_eval.save()
+                if is_new:
+                    to_create.append(q_eval)
+                else:
+                    to_update.append(q_eval)
                 evaluation_results.append(result if eval_type == 'auto' else None)
+
+            if to_create:
+                QuestionEvaluation.objects.using(db_alias).bulk_create(to_create)
+            if to_update:
+                QuestionEvaluation.objects.using(db_alias).bulk_update(
+                    to_update,
+                    [
+                        'student_answer', 'is_answered', 'max_marks', 'evaluation_type',
+                        'evaluation_status', 'is_correct', 'marks_obtained', 'evaluation_notes',
+                        'evaluated_at',
+                    ],
+                )
             
             progress = refresh_evaluation_progress(self.exam)
 
@@ -306,23 +327,28 @@ class EvaluationService:
                 before_count = len(collected)
                 marks = section.marks_per_question
                 negative = section.negative_marking
-
-                add_questions(
-                    Question.objects.filter(
-                        exam=self.exam,
-                        pattern_section_id=section.id
-                    ).order_by('question_number_in_pattern', 'question_number', 'id'),
-                    marks=marks, negative=negative
+                section_capacity = (
+                    section.end_question - section.start_question + 1
+                    if section.start_question and section.end_question and section.end_question >= section.start_question >= 1
+                    else None
                 )
 
+                qs = Question.objects.filter(
+                    exam=self.exam,
+                    pattern_section_id=section.id
+                ).order_by('question_number_in_pattern', 'question_number', 'id')
+                if section_capacity is not None:
+                    qs = qs[:section_capacity]
+                add_questions(qs, marks=marks, negative=negative)
+
                 if len(collected) == before_count and section.name:
-                    add_questions(
-                        Question.objects.filter(
-                            exam=self.exam,
-                            pattern_section_name=section.name
-                        ).order_by('question_number_in_pattern', 'question_number', 'id'),
-                        marks=marks, negative=negative
-                    )
+                    qs_by_name = Question.objects.filter(
+                        exam=self.exam,
+                        pattern_section_name=section.name
+                    ).order_by('question_number_in_pattern', 'question_number', 'id')
+                    if section_capacity is not None:
+                        qs_by_name = qs_by_name[:section_capacity]
+                    add_questions(qs_by_name, marks=marks, negative=negative)
 
                 if len(collected) == before_count:
                     add_questions(
@@ -370,7 +396,7 @@ class EvaluationService:
         # Default to manual if nothing else is configured
         return 'manual'
     
-    def _auto_evaluate_question(self, q_eval: QuestionEvaluation, question: Question, student_answer: str, config: Dict = None) -> Dict:
+    def _auto_evaluate_question(self, q_eval: QuestionEvaluation, question: Question, student_answer: str, config: Dict = None, save: bool = True) -> Dict:
         """Auto-evaluate objective questions"""
         try:
             if not config:
@@ -398,7 +424,8 @@ class EvaluationService:
             q_eval.evaluation_status = 'auto_evaluated'
             q_eval.evaluated_at = timezone.now()
             q_eval.evaluation_notes = result.get('feedback', '')
-            q_eval.save()
+            if save:
+                q_eval.save()
             
             return result
             
@@ -406,7 +433,8 @@ class EvaluationService:
             # Mark as failed and require manual evaluation
             q_eval.evaluation_status = 'pending'
             q_eval.evaluation_notes = f"Auto-evaluation failed: {str(e)}"
-            q_eval.save()
+            if save:
+                q_eval.save()
             
             return {
                 'is_correct': False,
@@ -415,32 +443,46 @@ class EvaluationService:
                 'error': True
             }
     
-    def _evaluate_single_mcq(self, question: Question, student_answer: str, marks: float = None, negative: float = None) -> Dict:
-        """Evaluate single correct MCQ with negative marking support"""
-        if marks is None: marks = float(question.marks)
-        if negative is None: negative = float(question.negative_marks) if question.negative_marks else 0.0
+    def _evaluate_exact_match(self, question: Question, student_answer: str, marks: float = None, negative: float = None) -> Dict:
+        """Evaluate exact-match text answers (single MCQ, fill-in-the-blank) safely."""
+        if marks is None:
+            marks = float(question.marks)
+        if negative is None:
+            negative = float(question.negative_marks) if question.negative_marks else 0.0
 
-        correct_answer = question.correct_answer.strip().lower()
+        correct_answer = (question.correct_answer or '').strip().lower()
+        student_answer_stripped = (student_answer or '').strip().lower()
 
-        student_answer_stripped = student_answer.strip().lower()
-        
+        if not student_answer_stripped:
+            return {
+                'is_correct': False,
+                'marks_obtained': 0,
+                'feedback': 'Not attempted.'
+            }
+
+        if not correct_answer:
+            logger.warning('Missing answer key for question %s', question.pk)
+            return {
+                'is_correct': False,
+                'marks_obtained': 0,
+                'feedback': 'Missing answer key'
+            }
+
         is_correct = correct_answer == student_answer_stripped
-        
         if is_correct:
             marks_obtained = float(marks)
-        elif student_answer_stripped:  # Wrong answer — apply negative marks
+        else:
             marks_obtained = -float(negative)
-        else:  # Unanswered
-            marks_obtained = 0
-        
+
         return {
             'is_correct': is_correct,
             'marks_obtained': marks_obtained,
-            'feedback': 'Correct!' if is_correct else (
-                f'Wrong answer. Correct answer: {question.correct_answer}'
-                if student_answer_stripped else 'Not attempted.'
-            )
+            'feedback': 'Correct!' if is_correct else f'Wrong answer. Correct answer: {question.correct_answer}'
         }
+
+    def _evaluate_single_mcq(self, question: Question, student_answer: str, marks: float = None, negative: float = None) -> Dict:
+        """Evaluate single correct MCQ with negative marking support"""
+        return self._evaluate_exact_match(question, student_answer, marks=marks, negative=negative)
     
     def _evaluate_multiple_mcq(self, question: Question, student_answer: str, marks: float = None, negative: float = None) -> Dict:
         """Evaluate multiple correct MCQ with negative marking support"""
@@ -448,51 +490,63 @@ class EvaluationService:
         if negative is None: negative = float(question.negative_marks) if question.negative_marks else 0.0
 
         try:
-
+            raw_student = '' if student_answer is None else student_answer
             # Handle pipe-separated format: "option1|option2|option3"
-            if isinstance(student_answer, str) and '|' in student_answer:
-                student_answers = [ans.strip() for ans in student_answer.split('|') if ans.strip()]
-            elif isinstance(student_answer, str):
+            if isinstance(raw_student, str) and '|' in raw_student:
+                student_answers = [ans.strip() for ans in raw_student.split('|') if ans.strip()]
+            elif isinstance(raw_student, str):
                 try:
                     # Try JSON format as fallback
-                    student_answers = json.loads(student_answer)
-                except:
-                    student_answers = [student_answer] if student_answer.strip() else []
+                    parsed_student = json.loads(raw_student)
+                    student_answers = parsed_student if isinstance(parsed_student, list) else [parsed_student]
+                except Exception:
+                    student_answers = [raw_student] if raw_student.strip() else []
             else:
-                student_answers = [student_answer]
-            
+                student_answers = [raw_student]
+
+            raw_correct = '' if question.correct_answer is None else question.correct_answer
             # Handle correct answer format
-            if isinstance(question.correct_answer, str) and '|' in question.correct_answer:
-                correct_answers = [ans.strip() for ans in question.correct_answer.split('|') if ans.strip()]
-            elif isinstance(question.correct_answer, str):
+            if isinstance(raw_correct, str) and '|' in raw_correct:
+                correct_answers = [ans.strip() for ans in raw_correct.split('|') if ans.strip()]
+            elif isinstance(raw_correct, str):
                 try:
-                    correct_answers = json.loads(question.correct_answer)
-                except:
-                    correct_answers = [question.correct_answer]
+                    parsed_correct = json.loads(raw_correct)
+                    correct_answers = parsed_correct if isinstance(parsed_correct, list) else [parsed_correct]
+                except Exception:
+                    correct_answers = [raw_correct] if raw_correct.strip() else []
             else:
-                correct_answers = question.correct_answer
-            
-            # Convert to sets for comparison (case-insensitive)
-            correct_set = set(str(ans).strip().lower() for ans in correct_answers)
-            student_set = set(str(ans).strip().lower() for ans in student_answers)
-            
+                correct_answers = raw_correct
+
+            # Convert to sets for comparison (case-insensitive), ignoring blank entries
+            correct_set = {str(ans).strip().lower() for ans in correct_answers if str(ans).strip()}
+            student_set = {str(ans).strip().lower() for ans in student_answers if str(ans).strip()}
+
+            if not student_set:
+                return {
+                    'is_correct': False,
+                    'marks_obtained': 0,
+                    'feedback': 'Not attempted.'
+                }
+
+            if not correct_set:
+                logger.warning('Missing answer key for question %s', question.pk)
+                return {
+                    'is_correct': False,
+                    'marks_obtained': 0,
+                    'feedback': 'Missing answer key'
+                }
+
             is_correct = correct_set == student_set
-            
+
             if is_correct:
                 marks_obtained = float(marks)
-            elif student_set:  # Wrong answer — apply negative marks
+            else:  # Wrong answer — apply negative marks
                 marks_obtained = -float(negative)
-            else:  # Unanswered
-                marks_obtained = 0
 
-            
             return {
                 'is_correct': is_correct,
                 'marks_obtained': marks_obtained,
-                'feedback': 'Correct!' if is_correct else (
-                    f'Wrong answer. Correct answers: {", ".join(correct_answers)}'
-                    if student_set else 'Not attempted.'
-                )
+                'feedback': 'Correct!' if is_correct else f'Wrong answer. Correct answers: {", ".join(str(a) for a in correct_answers)}'
             }
         except Exception as e:
             return {
@@ -506,31 +560,39 @@ class EvaluationService:
         if marks is None: marks = float(question.marks)
         if negative is None: negative = float(question.negative_marks) if question.negative_marks else 0.0
 
-        correct_answer = question.correct_answer.strip().lower()
+        correct_answer = (question.correct_answer or '').strip().lower()
+        student_answer_stripped = (student_answer or '').strip().lower()
 
-        student_answer_stripped = student_answer.strip().lower()
-        
+        if not student_answer_stripped:
+            return {
+                'is_correct': False,
+                'marks_obtained': 0,
+                'feedback': 'Not attempted.'
+            }
+
+        if not correct_answer:
+            logger.warning('Missing answer key for question %s', question.pk)
+            return {
+                'is_correct': False,
+                'marks_obtained': 0,
+                'feedback': 'Missing answer key'
+            }
+
         # Normalize answers
         correct_bool = correct_answer in ['true', 't', 'yes', 'y', '1']
         student_bool = student_answer_stripped in ['true', 't', 'yes', 'y', '1']
-        
-        is_correct = correct_bool == student_bool and bool(student_answer_stripped)
-        
+
+        is_correct = correct_bool == student_bool
+
         if is_correct:
             marks_obtained = float(marks)
-        elif student_answer_stripped:  # Wrong answer — apply negative marks
+        else:  # Wrong answer — apply negative marks
             marks_obtained = -float(negative)
-        else:  # Unanswered
-            marks_obtained = 0
 
-        
         return {
             'is_correct': is_correct,
             'marks_obtained': marks_obtained,
-            'feedback': 'Correct!' if is_correct else (
-                f'Wrong answer. Correct answer: {question.correct_answer}'
-                if student_answer_stripped else 'Not attempted.'
-            )
+            'feedback': 'Correct!' if is_correct else f'Wrong answer. Correct answer: {question.correct_answer}'
         }
     
     def _evaluate_numerical(self, question: Question, student_answer: str, marks: float = None, negative: float = None) -> Dict:
@@ -581,31 +643,7 @@ class EvaluationService:
     
     def _evaluate_fill_blank(self, question: Question, student_answer: str, marks: float = None, negative: float = None) -> Dict:
         """Evaluate fill-in-the-blank questions with negative marking support"""
-        if marks is None: marks = float(question.marks)
-        if negative is None: negative = float(question.negative_marks) if question.negative_marks else 0.0
-
-        correct_answer = question.correct_answer.strip().lower()
-
-        student_answer_stripped = student_answer.strip().lower()
-        
-        # Simple string matching (can be enhanced with fuzzy matching)
-        is_correct = correct_answer == student_answer_stripped
-        
-        if is_correct:
-            marks_obtained = float(marks)
-        elif student_answer_stripped:  # Wrong answer — apply negative marks
-            marks_obtained = -float(negative)
-        else:  # Unanswered
-            marks_obtained = 0
-        
-        return {
-            'is_correct': is_correct,
-            'marks_obtained': marks_obtained,
-            'feedback': 'Correct!' if is_correct else (
-                f'Wrong answer. Correct answer: {question.correct_answer}'
-                if student_answer_stripped else 'Not attempted.'
-            )
-        }
+        return self._evaluate_exact_match(question, student_answer, marks=marks, negative=negative)
     
     def _create_evaluation_batch(self, batch_type: str, question_evaluations: List[QuestionEvaluation]) -> EvaluationBatch:
         """Create an evaluation batch for manual or AI evaluation"""

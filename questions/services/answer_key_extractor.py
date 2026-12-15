@@ -6,6 +6,7 @@ from typing import Dict, List, Optional, Tuple
 
 from django.conf import settings
 
+from questions.services.numeric_answers import parse_numeric_value
 from questions.services.paper_extraction import (
     PaperExtractionError,
     call_gemini,
@@ -72,18 +73,37 @@ def _plain_answer(ans: str) -> str:
 def normalize_answer(answer: str, is_mcq: bool = False) -> str:
     """Normalize extracted answer string.
 
-    MCQ answers: '(A)' -> 'A', '(a), (c)' -> 'A, C'.
-    Numerical answers: trimmed raw string.
+    MCQ answers: '(A)' -> 'A', '(a), (c)' -> 'A, C', 'A and C' -> 'A, C',
+    and numeric MCQ labels ('1, 3' when is_mcq=True) -> 'A, C'.
+    Numerical / text answers: trimmed plain string.
     """
     raw = str(answer or '').strip()
     if not raw:
         return ''
 
-    letters = MCQ_LETTER_PATTERN.findall(raw)
-    # Check if raw string is an MCQ letter sequence (e.g., "(A)", "B, C", "a / c")
-    cleaned_test = re.sub(r'[\s,\(\)\[\]/|&;.]+', '', raw)
-    if letters and (is_mcq or (cleaned_test and all(c.upper() in 'ABCDEFGH' for c in cleaned_test))):
-        return ', '.join(l.upper() for l in letters)
+    # Split on connectors ("and", "or") and delimiters while keeping tokens intact
+    # so words like "and" are never parsed as letters 'A' and 'D'.
+    connector_cleaned = re.sub(r'\b(?:and|or)\b', ',', raw, flags=re.IGNORECASE)
+    tokens = [t for t in re.split(r'[\s,;/|&+]+', connector_cleaned) if t]
+
+    parsed_letters: List[str] = []
+    all_tokens_valid = bool(tokens)
+    for token in tokens:
+        stripped = re.sub(r'^[\(\[\.]+|[\)\]\.]+$', '', token)
+        if not stripped:
+            continue
+        if len(stripped) == 1 and stripped.upper() in 'ABCDEFGH':
+            parsed_letters.append(stripped.upper())
+        elif is_mcq and stripped.isdigit() and 1 <= int(stripped) <= 8:
+            parsed_letters.append(chr(ord('A') + int(stripped) - 1))
+        elif len(stripped) >= 2 and all(ch.upper() in 'ABCDEFGH' for ch in stripped):
+            parsed_letters.extend(ch.upper() for ch in stripped)
+        else:
+            all_tokens_valid = False
+            break
+
+    if all_tokens_valid and parsed_letters:
+        return ', '.join(dict.fromkeys(parsed_letters))
 
     return _plain_answer(raw)
 
@@ -170,15 +190,16 @@ def match_answers_to_exam(entries: List[Dict], exam) -> List[Dict]:
     by_question_number: Dict[int, any] = {}
     by_paper_question_number: Dict[int, any] = {}
     by_subject_ordered: Dict[str, List[any]] = {}
+    by_section_qs: Dict[Optional[int], List[any]] = {}
 
     for q in questions:
         norm_subj = map_subject(q.subject, exam_subjects).lower() if q.subject else ''
         if norm_subj and q.question_number is not None:
-            by_subject_and_num[(norm_subj, q.question_number)] = q
+            by_subject_and_num.setdefault((norm_subj, q.question_number), q)
         if norm_subj and q.question_number_in_pattern is not None:
-            by_subject_and_pattern_num[(norm_subj, q.question_number_in_pattern)] = q
+            by_subject_and_pattern_num.setdefault((norm_subj, q.question_number_in_pattern), q)
         if norm_subj and getattr(q, 'paper_question_number', None) is not None:
-            by_subject_and_paper_num[(norm_subj, q.paper_question_number)] = q
+            by_subject_and_paper_num.setdefault((norm_subj, q.paper_question_number), q)
 
         if q.question_number is not None and q.question_number not in by_question_number:
             by_question_number[q.question_number] = q
@@ -187,6 +208,46 @@ def match_answers_to_exam(entries: List[Dict], exam) -> List[Dict]:
 
         if norm_subj:
             by_subject_ordered.setdefault(norm_subj, []).append(q)
+        by_section_qs.setdefault(q.pattern_section_id, []).append(q)
+
+    # Pre-compute section-resemblance targets per subject when a key matches one section's count
+    entries_by_subj: Dict[Optional[str], List[Dict]] = {}
+    for entry in entries:
+        s_key = map_subject(entry['subject'], exam_subjects).lower() if entry.get('subject') else None
+        entries_by_subj.setdefault(s_key, []).append(entry)
+
+    def _resemblance_score(sec_qs: List[any], subj_entries: List[Dict]) -> int:
+        if not sec_qs:
+            return 0
+        q_types = {q.question_type for q in sec_qs}
+        score = 0
+        for e in subj_entries:
+            ans = str(e.get('answer') or '').strip()
+            is_num = bool(NUMERIC_ANSWER_PATTERN.match(ans))
+            letters = re.findall(r'\b[A-Ha-h]\b', ans)
+            if is_num and 'numerical' in q_types:
+                score += 1
+            elif len(letters) > 1 and 'multiple_mcq' in q_types:
+                score += 2
+            elif len(letters) == 1 and ('single_mcq' in q_types or 'multiple_mcq' in q_types):
+                score += 1
+        return score
+
+    section_scope_by_subj: Dict[Optional[str], List[any]] = {}
+    for s_key, subj_entries in entries_by_subj.items():
+        candidate_secs = []
+        for sec_id, sec_qs in by_section_qs.items():
+            if sec_id is None or not sec_qs:
+                continue
+            if s_key is not None:
+                sec_subj = map_subject(sec_qs[0].subject, exam_subjects).lower() if sec_qs[0].subject else ''
+                if sec_subj != s_key:
+                    continue
+            if len(sec_qs) == len(subj_entries):
+                candidate_secs.append(sec_qs)
+        if candidate_secs:
+            best_sec_qs = max(candidate_secs, key=lambda sq: _resemblance_score(sq, subj_entries))
+            section_scope_by_subj[s_key] = best_sec_qs
 
     # Track duplicates in the extracted entries
     key_counts: Dict[Tuple[Optional[str], int], int] = {}
@@ -205,8 +266,29 @@ def match_answers_to_exam(entries: List[Dict], exam) -> List[Dict]:
 
         matched_q = None
 
+        # Priority 0: If extracted entries for this subject match a specific section by count & type resemblance
+        scoped_qs = section_scope_by_subj.get(norm_subj)
+        if scoped_qs:
+            subj_entries = entries_by_subj.get(norm_subj, [])
+            min_entry_no = min((e['question_number'] for e in subj_entries), default=1)
+            first_q_no = getattr(scoped_qs[0], 'question_number', 1) or 1
+            matched_q = next(
+                (q for q in scoped_qs if getattr(q, 'paper_question_number', None) == q_no),
+                None,
+            ) or next(
+                (q for q in scoped_qs if q.question_number_in_pattern == q_no),
+                None,
+            )
+            if not matched_q and min_entry_no == 1 and first_q_no > 1 and 1 <= q_no <= len(scoped_qs):
+                # Key is 1-based (e.g. 1..25) while exam section is offset (e.g. Q6..Q30)
+                matched_q = scoped_qs[q_no - 1]
+            if not matched_q:
+                matched_q = next((q for q in scoped_qs if q.question_number == q_no), None)
+            if not matched_q and 1 <= q_no <= len(scoped_qs):
+                matched_q = scoped_qs[q_no - 1]
+
         # Priority 1: Match with subject if subject is specified
-        if norm_subj:
+        if not matched_q and norm_subj:
             matched_q = by_subject_and_paper_num.get((norm_subj, q_no))
             if not matched_q:
                 matched_q = by_subject_and_pattern_num.get((norm_subj, q_no))
@@ -267,7 +349,7 @@ def match_answers_to_exam(entries: List[Dict], exam) -> List[Dict]:
                 flags.append(f"answer \"{answer}\" is not a valid option label")
 
         elif matched_q.question_type == 'numerical':
-            if not NUMERIC_ANSWER_PATTERN.match(answer.strip()):
+            if parse_numeric_value(answer) is None:
                 flags.append(f"numerical answer \"{answer}\" is not a number")
 
         results.append({

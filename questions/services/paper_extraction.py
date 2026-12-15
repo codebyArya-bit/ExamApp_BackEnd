@@ -84,10 +84,12 @@ Rules:
   question_text (a diagram in the stem) or in an option (an option that is a picture).
   If the choices (A)-(D) are each a graph/diagram image ![](url), put those 4 image links in options in order
   and do NOT put them in question_text.
-- options: the choices in order (A, B, C, D), text only without the label. If the selectable choices are
-  bare labels that refer to content printed elsewhere (for example "(A) 1." referring to "(1) <content>", or
-  "(A) A." referring to "(A) ![](url)"), output the referenced content/image URL. If the same set of choices is
-  printed twice, output it once. Use \\epsilon_{{0}} (never \\in_{{0}}) for permittivity.
+- options: the choices in order (A, B, C, D), text only without the label. NEVER return bare labels
+  like ["1.", "2.", "3.", "4."] or ["A", "B", "C", "D"] as options: always transcribe the full LaTeX
+  formula, text, or ![](url) image for each choice. If the selectable choices are bare labels that refer to
+  content printed elsewhere (for example "(A) 1." referring to "(1) <content>", or "(A) A." referring to
+  "(A) ![](url)"), output the referenced content/image URL. If the same set of choices is printed twice,
+  output it once. Use \epsilon_{{0}} (never \in_{{0}}) for permittivity.
 - question_type: single_mcq (exactly one correct choice), multiple_mcq (the paper says one or more may be
   correct), numerical (numeric answer, no choices - e.g. "Find the value of n", "in μC", "in N/C", "ratio b/a"),
   fill_blank, true_false, subjective (written or constructed proof/essay answer).
@@ -357,22 +359,33 @@ def prints_answers(markdown: str) -> bool:
 
 
 def _extract_image_options_from_stem(stem: str, options: List[str]) -> Tuple[str, List[str]]:
-    """If options are bare labels (A, B, C, D) and stem ends with labeled option images, move them into options."""
+    """If options are bare labels (A-D or 1-4) and stem ends with labeled option values/images, move them into options."""
     if len(options) < 2:
         return stem, options
-    letters = [re.sub(r'[()\[\].\s]', '', o).upper() for o in options]
-    if letters != [chr(65 + i) for i in range(len(letters))]:
+    labels = [re.sub(r'[()\[\].\s]', '', o).upper() for o in options]
+    alpha_labels = [chr(65 + i) for i in range(len(labels))]
+    num_labels = [str(i + 1) for i in range(len(labels))]
+    if labels != alpha_labels and labels != num_labels:
         return stem, options
+    seq = alpha_labels if labels == alpha_labels else num_labels
     pattern = re.compile(
-        r'\s*(?:\(\s*A\s*\)|(?<![A-Za-z0-9])A[.)])\s*(https?://\S+)\s*'
-        + ''.join(rf'(?:\(\s*{chr(65 + i)}\s*\)|(?<![A-Za-z0-9]){chr(65 + i)}[.)])\s*(https?://\S+)\s*' for i in range(1, len(letters)))
-        + r'$',
-        re.I,
+        r'\s*'
+        + ''.join(
+            rf'(?:\(\s*{re.escape(lbl)}\s*\)|(?<![A-Za-z0-9]){re.escape(lbl)}[.)])\s*(.+?)\s*'
+            for lbl in seq
+        )
+        + r'(?:\n\s*(https?://\S+)\s*)?$',
+        re.I | re.S,
     )
     m = pattern.search(stem)
     if not m:
         return stem, options
-    return stem[:m.start()].rstrip(), [m.group(i + 1) for i in range(len(letters))]
+    extracted = [_wrap_math(m.group(i + 1).strip()) for i in range(len(seq))]
+    trailing_url = m.group(len(seq) + 1)
+    new_stem = stem[:m.start()].rstrip()
+    if trailing_url:
+        new_stem = f'{new_stem}\n\n{trailing_url}' if new_stem else trailing_url
+    return new_stem, extracted
 
 
 def clean_question(raw: Dict, subjects: List[str], answers_printed: bool, answer_key: Dict) -> Dict:
@@ -419,8 +432,16 @@ def review_reasons(q: Dict, markdown: str) -> List[str]:
         if len(opts) < 2:
             reasons.append('MCQ has fewer than 2 options')
         letters = [re.sub(r'[()\[\].]', '', _plain(o)) for o in opts]
-        if len(letters) >= 2 and letters == [chr(97 + i) for i in range(len(letters))]:
+        is_alpha_labels = len(letters) >= 2 and letters == [chr(97 + i) for i in range(len(letters))]
+        is_punctuated_num_labels = (
+            len(letters) >= 2
+            and letters == [str(i + 1) for i in range(len(letters))]
+            and all(re.search(r'[()\[\].]', _plain(o)) for o in opts)
+        )
+        if is_alpha_labels:
             reasons.append('options are only labels (A, B, C, D); the real options may be in an image')
+        elif is_punctuated_num_labels:
+            reasons.append('options are only labels (1-4); the real options may be in an image')
         if re.fullmatch(r'[A-D](,[A-D])*', q['answer']) and \
                 any(ord(a) - ord('A') >= len(opts) for a in q['answer'].split(',')):
             reasons.append(f'answer {q["answer"]} does not match the {len(opts)} options')
